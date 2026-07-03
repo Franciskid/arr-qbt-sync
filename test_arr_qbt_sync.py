@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import sqlite3
 import tempfile
@@ -497,6 +498,39 @@ class RadarrRecoveryTests(unittest.TestCase):
 		self.assertEqual(recovered, [])
 		qbt.rename_file.assert_not_called()
 		qbt.rename_folder.assert_not_called()
+
+	def test_radarr_rescan_uses_one_command_per_movie(self):
+		requests = []
+
+		class Response:
+			def __enter__(self):
+				return self
+
+			def __exit__(self, *_args):
+				return False
+
+		def capture(request, timeout):
+			requests.append(request)
+			self.assertEqual(timeout, 30)
+			return Response()
+
+		with mock.patch.object(arr_qbt_sync.urllib.request, "urlopen", side_effect=capture):
+			result = arr_qbt_sync.trigger_radarr_rescan(
+				[639, 638, 639],
+				config={"url": "http://radarr", "api_key": "secret"},
+			)
+
+		self.assertTrue(result)
+		self.assertEqual(len(requests), 2)
+		self.assertEqual(
+			[json.loads(request.data.decode()) for request in requests],
+			[
+				{"name": "RescanMovie", "movieId": 638},
+				{"name": "RescanMovie", "movieId": 639},
+			],
+		)
+		self.assertTrue(all(request.full_url == "http://radarr/api/v3/command" for request in requests))
+		self.assertTrue(all(request.get_method() == "POST" for request in requests))
 
 
 class FinalizeRepointTests(unittest.TestCase):

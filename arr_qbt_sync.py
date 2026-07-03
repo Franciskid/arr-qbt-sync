@@ -1043,27 +1043,33 @@ def trigger_radarr_rescan(movie_ids, config=None):
 	if not config:
 		log("Radarr rescan skipped; API config is unavailable")
 		return False
-	payload = json.dumps({
-		"name": "RescanMovie",
-		"movieIds": sorted(set(movie_ids)),
-	}).encode()
-	request = urllib.request.Request(
-		config["url"] + "/api/v3/command",
-		data=payload,
-		headers={
-			"Content-Type": "application/json",
-			"X-Api-Key": config["api_key"],
-		},
-		method="POST",
-	)
-	try:
-		with urllib.request.urlopen(request, timeout=30):
-			pass
-	except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
-		log(f"Radarr rescan request failed: {error}")
-		return False
-	log(f"Radarr rescan requested for {len(set(movie_ids))} recovered movie(s)")
-	return True
+	unique_movie_ids = sorted(set(movie_ids))
+	requested = 0
+	failed = False
+	for movie_id in unique_movie_ids:
+		payload = json.dumps({
+			"name": "RescanMovie",
+			"movieId": movie_id,
+		}).encode()
+		request = urllib.request.Request(
+			config["url"] + "/api/v3/command",
+			data=payload,
+			headers={
+				"Content-Type": "application/json",
+				"X-Api-Key": config["api_key"],
+			},
+			method="POST",
+		)
+		try:
+			with urllib.request.urlopen(request, timeout=30):
+				pass
+		except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
+			log(f"Radarr rescan request failed for movie {movie_id}: {error}")
+			failed = True
+			continue
+		requested += 1
+	log(f"Radarr rescan requested for {requested} recovered movie(s)")
+	return requested > 0 and not failed
 
 
 def handle_delete_event(app_name, qbt):
