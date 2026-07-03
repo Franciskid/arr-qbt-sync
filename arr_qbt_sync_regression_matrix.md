@@ -10,6 +10,7 @@ This file documents production failures that must stay covered by tests.
 | `The Accountant` / `The Accountant²` | Radarr sent downloads to qBittorrent and history had exact movie ids, but no import hook fired; completed torrents stayed at the movie root or release folder and Radarr showed the movies as missing. | `test_recovers_completed_accountant_downloads_from_radarr_history`, `test_recovery_skips_torrents_without_radarr_history`, `test_recovery_skips_incomplete_or_multi_video_torrents` |
 | Bulk Radarr recovery rescan | Radarr accepted a bulk-looking `RescanMovie` payload but only rescanned one movie, leaving other recovered files present on disk but still missing in Radarr. | `test_radarr_rescan_uses_one_command_per_movie` |
 | Cross-drive Radarr recovery | A recovered torrent could be renamed into the correct relative movie folder while still saved under the wrong qBittorrent library root, so Radarr could not see the file. | `test_recovery_moves_cross_drive_torrent_to_movie_root` |
+| Root-level sidecar metadata loss | qBittorrent `renameFile` moved only the video, leaving release-matched NFO, artwork, and subtitle sidecars at the library root where Jellyfin could no longer associate them with the movie. | `SidecarMoveTests`, `test_root_level_finalize_moves_matching_sidecars_with_video`, `test_recovers_completed_accountant_downloads_from_radarr_history`, `test_recovery_moves_cross_drive_torrent_to_movie_root` |
 | Cross-drive imports | qBittorrent paths could be partially renamed, then moved between drives before all file paths were valid. | `test_cross_drive_finalize_stops_before_set_location`, `test_failed_pre_folder_rename_does_not_rename_folder_or_location` |
 | Destination conflicts | qBittorrent can reject `renameFolder` or `renameFile` when Arr already populated the destination. | `test_failed_renamefolder_skips_source_removal`, `test_rename_folder_soft_fails_on_conflict`, `test_rename_file_soft_fails_on_conflict` |
 | Source cleanup data loss risk | Cleanup must not delete unique videos or conflicting destination files. | `SourceCleanupGuardTests` |
@@ -24,6 +25,7 @@ The test suite now covers these full workflows with qBittorrent/Radarr/Sonarr co
 - Radarr completed-download recovery from history for both a root-level single-file torrent and a release-folder torrent.
 - Radarr recovery rescan fan-out where each recovered movie gets its own `RescanMovie` command.
 - Radarr completed-download recovery that also moves the qBittorrent save path to the correct movie library root.
+- Root-level video re-pointing that carries exact release-matched sidecars into the movie folder and skips destination conflicts.
 - Cross-drive finalized import with `stop` before `setLocation`.
 - Failed pre-rename and failed qBittorrent rename paths that preserve state and skip cleanup.
 - Cleanup and delete-event guardrails around source folders, hardlinks, unique videos, and Arr tracking.

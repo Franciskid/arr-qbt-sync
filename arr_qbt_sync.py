@@ -57,6 +57,20 @@ def load_config(path):
 
 
 ARR_TO_QBT_PATHS, ARR_TO_JELLYFIN_PATHS, VIDEO_EXTENSIONS = load_config(CONFIG_PATH)
+SIDECAR_EXTENSIONS = {
+	".nfo",
+	".srt",
+	".ass",
+	".ssa",
+	".sub",
+	".idx",
+	".vtt",
+	".jpg",
+	".jpeg",
+	".png",
+	".webp",
+	".xml",
+}
 
 
 def log(message):
@@ -96,6 +110,20 @@ def arr_to_qbt(path_str):
 	prefix, target = longest_prefix_match(path_str, ARR_TO_QBT_PATHS)
 	if prefix is None:
 		raise ValueError(f"No Arr->qBittorrent path mapping for: {path_str}")
+	suffix = path_str[len(prefix):]
+	return target + suffix
+
+
+def qbt_to_arr(path_str):
+	if not path_str:
+		return ""
+	reverse_mapping = {
+		qbt_path: arr_path
+		for arr_path, qbt_path in ARR_TO_QBT_PATHS.items()
+	}
+	prefix, target = longest_prefix_match(path_str, reverse_mapping)
+	if prefix is None:
+		raise ValueError(f"No qBittorrent->Arr path mapping for: {path_str}")
 	suffix = path_str[len(prefix):]
 	return target + suffix
 
@@ -335,6 +363,44 @@ def build_mapping(source_path_arr, imported_path_arr):
 
 def is_video_file(path_str):
 	return Path(path_str).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def is_sidecar_file(path_str):
+	return Path(path_str).suffix.lower() in SIDECAR_EXTENSIONS
+
+
+def sidecar_matches_video(sidecar_name, video_name):
+	stem = Path(video_name).stem
+	return (
+		Path(sidecar_name).stem == stem
+		or sidecar_name.startswith(stem + ".")
+		or sidecar_name.startswith(stem + "-")
+	)
+
+
+def move_matching_sidecars(source_folder, target_folder, video_name):
+	if not source_folder or not target_folder or not video_name:
+		return []
+	source = Path(source_folder)
+	target = Path(target_folder)
+	if not source.exists() or not source.is_dir():
+		return []
+	target.mkdir(parents=True, exist_ok=True)
+
+	moved = []
+	for child in sorted(source.iterdir()):
+		if not child.is_file() or not is_sidecar_file(child.name):
+			continue
+		if not sidecar_matches_video(child.name, video_name):
+			continue
+		destination = target / child.name
+		if destination.exists():
+			log(f"sidecar move skipped; destination exists: {destination}")
+			continue
+		shutil.move(str(child), str(destination))
+		moved.append(str(destination))
+		log(f"Moved sidecar with root-level video: {child} -> {destination}")
+	return moved
 
 
 def torrent_video_count(files):
@@ -999,6 +1065,17 @@ def recover_missing_radarr_downloads(qbt, db_path=Path("/config/radarr.db")):
 			repointed = qbt.rename_folder(download_id, old_root, desired_root_rel)
 		elif current_rel != desired_rel:
 			repointed = qbt.rename_file(download_id, current_rel, desired_rel)
+			if repointed and "/" not in current_rel:
+				try:
+					source_sidecar_root_arr = qbt_to_arr(torrent.get("save_path", ""))
+				except ValueError as error:
+					log(f"Radarr recovery sidecar move skipped: {error}")
+				else:
+					move_matching_sidecars(
+						source_sidecar_root_arr,
+						movie["path_arr"],
+						current_rel,
+					)
 
 		if not repointed:
 			log(f"Radarr recovery left torrent unchanged after qBittorrent rejected re-point: {torrent.get('name', download_id)}")
@@ -1259,6 +1336,12 @@ def finalize_transfer(app_name, qbt, download_id, state):
 				continue
 			if current_rel != desired_rel:
 				if qbt.rename_file(download_id, current_rel, desired_rel):
+					if "/" not in current_rel and is_arr_root_path(source_folder_arr):
+						move_matching_sidecars(
+							source_folder_arr,
+							target_root_arr,
+							current_rel,
+						)
 					file_names[file_names.index(current_rel)] = desired_rel
 				else:
 					repoint_complete = False

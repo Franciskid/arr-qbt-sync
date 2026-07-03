@@ -92,6 +92,57 @@ class RootLinkCleanupTests(unittest.TestCase):
 			self.assertTrue(source.exists())
 
 
+class SidecarMoveTests(unittest.TestCase):
+	def test_moves_matching_root_sidecars_only(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source = root / "source"
+			target = root / "Movie (2026)"
+			source.mkdir()
+			target.mkdir()
+			(source / "movie-poster.jpg").write_bytes(b"poster")
+			(source / "movie.eng.srt").write_bytes(b"subtitle")
+			(source / "movie.nfo").write_bytes(b"nfo")
+			(source / "other-poster.jpg").write_bytes(b"other")
+			(source / "movie.mkv").write_bytes(b"video")
+
+			moved = arr_qbt_sync.move_matching_sidecars(
+				str(source),
+				str(target),
+				"movie.mkv",
+			)
+
+			self.assertEqual(
+				sorted(Path(path).name for path in moved),
+				["movie-poster.jpg", "movie.eng.srt", "movie.nfo"],
+			)
+			self.assertEqual((target / "movie-poster.jpg").read_bytes(), b"poster")
+			self.assertEqual((target / "movie.eng.srt").read_bytes(), b"subtitle")
+			self.assertEqual((target / "movie.nfo").read_bytes(), b"nfo")
+			self.assertTrue((source / "other-poster.jpg").exists())
+			self.assertTrue((source / "movie.mkv").exists())
+
+	def test_keeps_sidecar_when_destination_exists(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source = root / "source"
+			target = root / "Movie (2026)"
+			source.mkdir()
+			target.mkdir()
+			(source / "movie.eng.srt").write_bytes(b"source")
+			(target / "movie.eng.srt").write_bytes(b"target")
+
+			moved = arr_qbt_sync.move_matching_sidecars(
+				str(source),
+				str(target),
+				"movie.mkv",
+			)
+
+			self.assertEqual(moved, [])
+			self.assertEqual((source / "movie.eng.srt").read_bytes(), b"source")
+			self.assertEqual((target / "movie.eng.srt").read_bytes(), b"target")
+
+
 class SourceCleanupGuardTests(unittest.TestCase):
 	def test_move_remaining_blocks_conflicting_video_destination(self):
 		with tempfile.TemporaryDirectory() as temp_dir:
@@ -443,7 +494,8 @@ class RadarrRecoveryTests(unittest.TestCase):
 		qbt.rename_folder.return_value = True
 		qbt.wait_for_recheck.return_value = {"progress": 1}
 
-		recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
+		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars:
+			recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
 
 		self.assertEqual(recovered, [638, 639])
 		qbt.rename_file.assert_called_once_with(
@@ -459,6 +511,11 @@ class RadarrRecoveryTests(unittest.TestCase):
 		self.assertEqual(qbt.recheck.call_count, 2)
 		self.assertEqual(qbt.resume.call_count, 2)
 		qbt.set_location.assert_not_called()
+		move_sidecars.assert_called_once_with(
+			"/movies6",
+			"/movies6/The Accountant (2016)",
+			"The.Accountant.2016.MULTi.VFF.1080p.BluRay.AC3.x265-Winks.mkv",
+		)
 
 	def test_recovery_moves_cross_drive_torrent_to_movie_root(self):
 		db_path = self._db()
@@ -496,7 +553,8 @@ class RadarrRecoveryTests(unittest.TestCase):
 		qbt.wait_for_location_settle.return_value = {"save_path": "/media3/Movies"}
 		qbt.wait_for_recheck.return_value = {"progress": 1}
 
-		recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
+		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars:
+			recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
 
 		self.assertEqual(recovered, [511])
 		qbt.rename_file.assert_called_once_with(
@@ -512,6 +570,11 @@ class RadarrRecoveryTests(unittest.TestCase):
 		qbt.wait_for_location_settle.assert_called_once_with(
 			"38d2f4cd2e6b5d9108d9e37da7f12f6e905124ce",
 			"/media3/Movies",
+		)
+		move_sidecars.assert_called_once_with(
+			"/movies6",
+			"/movies3/GOAT (2026)",
+			"Goat.2026.MULTI.VF2.2160p.WEBRip.iT.DV.HDR10+.x265.mkv",
 		)
 
 	def test_recovery_skips_torrents_without_radarr_history(self):
@@ -730,6 +793,45 @@ class FinalizeRepointTests(unittest.TestCase):
 
 		clear_state.assert_called_once_with("radarr", "hash")
 		trigger_scan.assert_called_once_with("/movies6/Movie (2026)")
+
+	def test_root_level_finalize_moves_matching_sidecars_with_video(self):
+		state = {
+			"source_folder_arr": "/movies6",
+			"target_root_arr": "/movies6/Movie (2026)",
+			"target_root_qbt": "/media6/Movies/Movie (2026)",
+			"library_root_qbt": "/media6/Movies",
+			"library_item_root_arr": "/movies6/Movie (2026)",
+			"mappings": [
+				arr_qbt_sync.build_mapping(
+					"/movies6/movie.mkv",
+					"/movies6/Movie (2026)/movie.mkv",
+				)
+			],
+		}
+		qbt = mock.Mock()
+		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
+		qbt.get_files.return_value = [{"name": "movie.mkv"}]
+		qbt.rename_file.return_value = True
+		qbt.wait_for_recheck.return_value = {"progress": 1}
+
+		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars, \
+			mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "imported_videos_are_present", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "clear_state"), \
+			mock.patch.object(arr_qbt_sync, "trigger_jellyfin_scan"):
+			arr_qbt_sync.finalize_transfer("radarr", qbt, "hash", state)
+
+		qbt.rename_file.assert_called_once_with(
+			"hash",
+			"movie.mkv",
+			"Movie (2026)/movie.mkv",
+		)
+		move_sidecars.assert_called_once_with(
+			"/movies6",
+			"/movies6/Movie (2026)",
+			"movie.mkv",
+		)
 
 	def test_cleanup_warning_does_not_preserve_state_when_source_is_gone(self):
 		qbt = mock.Mock()
