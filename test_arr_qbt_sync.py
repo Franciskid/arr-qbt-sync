@@ -426,11 +426,13 @@ class RadarrRecoveryTests(unittest.TestCase):
 				"hash": "430d73033da61ea00e046fc30d8e71147d5da889",
 				"name": "The.Accountant.2016.MULTi.VFF.1080p.BluRay.AC3.x265-Winks.mkv",
 				"progress": 1,
+				"save_path": "/media6/Movies",
 			},
 			{
 				"hash": "46ae373c4e609f9ecbc6a36011ab67c7070c587f",
 				"name": "The.Accountant.2.2025.MULTi.VF2.1080p.10bit.BluRay.x265.DDP.5.1-KTH",
 				"progress": 1,
+				"save_path": "/media6/Movies",
 			},
 		]
 		qbt.get_files.side_effect = [
@@ -456,6 +458,61 @@ class RadarrRecoveryTests(unittest.TestCase):
 		)
 		self.assertEqual(qbt.recheck.call_count, 2)
 		self.assertEqual(qbt.resume.call_count, 2)
+		qbt.set_location.assert_not_called()
+
+	def test_recovery_moves_cross_drive_torrent_to_movie_root(self):
+		db_path = self._db()
+		connection = sqlite3.connect(db_path)
+		connection.execute(
+			"insert into MovieMetadata (Id, Title, Year) values (?, ?, ?)",
+			(3, "GOAT", 2026),
+		)
+		connection.execute(
+			"insert into Movies (Id, Path, MovieFileId, MovieMetadataId) values (?, ?, ?, ?)",
+			(511, "/movies3/GOAT (2026)", 0, 3),
+		)
+		connection.execute(
+			"""
+			insert into History
+				(Id, SourceTitle, Date, EventType, DownloadId, MovieId)
+			values (?, ?, ?, ?, ?, ?)
+			""",
+			(3, "Goat.2026.MULTI.VF2.2160p.WEBRip.iT.DV.HDR10+.x265", "2026-07-03", 1, "38D2F4CD2E6B5D9108D9E37DA7F12F6E905124CE", 511),
+		)
+		connection.commit()
+		connection.close()
+
+		qbt = mock.Mock()
+		qbt.get_torrents.return_value = [{
+			"hash": "38d2f4cd2e6b5d9108d9e37da7f12f6e905124ce",
+			"name": "Goat.2026.MULTI.VF2.2160p.WEBRip.iT.DV.HDR10+.x265.mkv",
+			"progress": 1,
+			"save_path": "/media6/Movies",
+		}]
+		qbt.get_files.return_value = [{
+			"name": "Goat.2026.MULTI.VF2.2160p.WEBRip.iT.DV.HDR10+.x265.mkv",
+		}]
+		qbt.rename_file.return_value = True
+		qbt.wait_for_location_settle.return_value = {"save_path": "/media3/Movies"}
+		qbt.wait_for_recheck.return_value = {"progress": 1}
+
+		recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
+
+		self.assertEqual(recovered, [511])
+		qbt.rename_file.assert_called_once_with(
+			"38d2f4cd2e6b5d9108d9e37da7f12f6e905124ce",
+			"Goat.2026.MULTI.VF2.2160p.WEBRip.iT.DV.HDR10+.x265.mkv",
+			"GOAT (2026)/Goat.2026.MULTI.VF2.2160p.WEBRip.iT.DV.HDR10+.x265.mkv",
+		)
+		qbt.stop.assert_called_once_with("38d2f4cd2e6b5d9108d9e37da7f12f6e905124ce")
+		qbt.set_location.assert_called_once_with(
+			"38d2f4cd2e6b5d9108d9e37da7f12f6e905124ce",
+			"/media3/Movies",
+		)
+		qbt.wait_for_location_settle.assert_called_once_with(
+			"38d2f4cd2e6b5d9108d9e37da7f12f6e905124ce",
+			"/media3/Movies",
+		)
 
 	def test_recovery_skips_torrents_without_radarr_history(self):
 		db_path = self._db()

@@ -992,6 +992,7 @@ def recover_missing_radarr_downloads(qbt, db_path=Path("/config/radarr.db")):
 		current_rel = video_files[0].get("name", "").lstrip("/")
 		desired_rel = desired_root_rel.rstrip("/") + "/" + os.path.basename(current_rel)
 		old_root = common_root([item.get("name", "") for item in files])
+		location_changed = torrent.get("save_path") != library_root_qbt
 
 		repointed = True
 		if old_root and old_root != desired_root_rel and current_rel.startswith(old_root + "/"):
@@ -1002,6 +1003,17 @@ def recover_missing_radarr_downloads(qbt, db_path=Path("/config/radarr.db")):
 		if not repointed:
 			log(f"Radarr recovery left torrent unchanged after qBittorrent rejected re-point: {torrent.get('name', download_id)}")
 			continue
+
+		if location_changed:
+			qbt.stop(download_id)
+			qbt.set_location(download_id, library_root_qbt)
+			torrent_after_move = qbt.wait_for_location_settle(download_id, library_root_qbt)
+			if torrent_after_move.get("save_path") != library_root_qbt:
+				log(
+					"Radarr recovery location change did not settle for "
+					f"{torrent.get('name', download_id)}"
+				)
+				continue
 
 		qbt.recheck(download_id)
 		torrent_after = qbt.wait_for_recheck(download_id)
