@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import sqlite3
 import tempfile
 import unittest
 import urllib.error
@@ -34,6 +35,13 @@ class PathMappingTests(unittest.TestCase):
 	def test_video_extensions_come_from_config(self):
 		self.assertTrue(arr_qbt_sync.is_video_file("movie.MKV"))
 		self.assertFalse(arr_qbt_sync.is_video_file("poster.jpg"))
+
+	def test_common_root_for_single_file_folder_torrent_is_folder(self):
+		self.assertEqual(
+			arr_qbt_sync.common_root(["Release.Name/movie.mkv"]),
+			"Release.Name",
+		)
+		self.assertEqual(arr_qbt_sync.common_root(["movie.mkv"]), "")
 
 
 class RootLinkCleanupTests(unittest.TestCase):
@@ -346,6 +354,149 @@ class DeleteEventTests(unittest.TestCase):
 
 		qbt.get_torrents.assert_not_called()
 		qbt.delete_torrent.assert_not_called()
+
+
+class RadarrRecoveryTests(unittest.TestCase):
+	def _db(self):
+		temp_dir = tempfile.TemporaryDirectory()
+		path = Path(temp_dir.name) / "radarr.db"
+		connection = sqlite3.connect(path)
+		connection.executescript(
+			"""
+			create table MovieMetadata (
+				Id integer primary key,
+				Title text not null,
+				Year integer
+			);
+			create table Movies (
+				Id integer primary key,
+				Path text not null,
+				MovieFileId integer not null,
+				MovieMetadataId integer not null
+			);
+			create table History (
+				Id integer primary key,
+				SourceTitle text not null,
+				Date text not null,
+				Quality text not null default '{}',
+				Data text not null default '{}',
+				EventType integer,
+				DownloadId text,
+				MovieId integer not null,
+				Languages text not null default '[]'
+			);
+			"""
+		)
+		connection.executemany(
+			"insert into MovieMetadata (Id, Title, Year) values (?, ?, ?)",
+			[
+				(1, "The Accountant", 2016),
+				(2, "The Accountant²", 2025),
+			],
+		)
+		connection.executemany(
+			"insert into Movies (Id, Path, MovieFileId, MovieMetadataId) values (?, ?, ?, ?)",
+			[
+				(638, "/movies6/The Accountant (2016)", 0, 1),
+				(639, "/movies6/The Accountant² (2025)", 0, 2),
+			],
+		)
+		connection.executemany(
+			"""
+			insert into History
+				(Id, SourceTitle, Date, EventType, DownloadId, MovieId)
+			values (?, ?, ?, ?, ?, ?)
+			""",
+			[
+				(1, "Mr.Wolff.2016.MULTI.VFF.1080p.BluRay.AC3.5.1.x265-Winks", "2026-07-03", 1, "430D73033DA61EA00E046FC30D8E71147D5DA889", 638),
+				(2, "Mr.Wolff.2.2025.MULTI.VF2.1080p.BluRay.HDR10.EAC3.5.1.x265-KTH", "2026-07-03", 1, "46AE373C4E609F9ECBC6A36011AB67C7070C587F", 639),
+			],
+		)
+		connection.commit()
+		connection.close()
+		self.addCleanup(temp_dir.cleanup)
+		return path
+
+	def test_recovers_completed_accountant_downloads_from_radarr_history(self):
+		db_path = self._db()
+		qbt = mock.Mock()
+		qbt.get_torrents.return_value = [
+			{
+				"hash": "430d73033da61ea00e046fc30d8e71147d5da889",
+				"name": "The.Accountant.2016.MULTi.VFF.1080p.BluRay.AC3.x265-Winks.mkv",
+				"progress": 1,
+			},
+			{
+				"hash": "46ae373c4e609f9ecbc6a36011ab67c7070c587f",
+				"name": "The.Accountant.2.2025.MULTi.VF2.1080p.10bit.BluRay.x265.DDP.5.1-KTH",
+				"progress": 1,
+			},
+		]
+		qbt.get_files.side_effect = [
+			[{"name": "The.Accountant.2016.MULTi.VFF.1080p.BluRay.AC3.x265-Winks.mkv"}],
+			[{"name": "The.Accountant.2.2025.MULTi.VF2.1080p.10bit.BluRay.x265.DDP.5.1-KTH/The.Accountant.2.2025.MULTi.VF2.1080p.10bit.BluRay.x265.DDP.5.1-KTH.mkv"}],
+		]
+		qbt.rename_file.return_value = True
+		qbt.rename_folder.return_value = True
+		qbt.wait_for_recheck.return_value = {"progress": 1}
+
+		recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
+
+		self.assertEqual(recovered, [638, 639])
+		qbt.rename_file.assert_called_once_with(
+			"430d73033da61ea00e046fc30d8e71147d5da889",
+			"The.Accountant.2016.MULTi.VFF.1080p.BluRay.AC3.x265-Winks.mkv",
+			"The Accountant (2016)/The.Accountant.2016.MULTi.VFF.1080p.BluRay.AC3.x265-Winks.mkv",
+		)
+		qbt.rename_folder.assert_called_once_with(
+			"46ae373c4e609f9ecbc6a36011ab67c7070c587f",
+			"The.Accountant.2.2025.MULTi.VF2.1080p.10bit.BluRay.x265.DDP.5.1-KTH",
+			"The Accountant² (2025)",
+		)
+		self.assertEqual(qbt.recheck.call_count, 2)
+		self.assertEqual(qbt.resume.call_count, 2)
+
+	def test_recovery_skips_torrents_without_radarr_history(self):
+		db_path = self._db()
+		qbt = mock.Mock()
+		qbt.get_torrents.return_value = [{
+			"hash": "not-in-history",
+			"name": "The.Accountant.2016.mkv",
+			"progress": 1,
+		}]
+
+		recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
+
+		self.assertEqual(recovered, [])
+		qbt.get_files.assert_not_called()
+		qbt.rename_file.assert_not_called()
+		qbt.rename_folder.assert_not_called()
+
+	def test_recovery_skips_incomplete_or_multi_video_torrents(self):
+		db_path = self._db()
+		qbt = mock.Mock()
+		qbt.get_torrents.return_value = [
+			{
+				"hash": "430d73033da61ea00e046fc30d8e71147d5da889",
+				"name": "incomplete",
+				"progress": 0.5,
+			},
+			{
+				"hash": "46ae373c4e609f9ecbc6a36011ab67c7070c587f",
+				"name": "multi",
+				"progress": 1,
+			},
+		]
+		qbt.get_files.return_value = [
+			{"name": "multi/movie-a.mkv"},
+			{"name": "multi/movie-b.mkv"},
+		]
+
+		recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
+
+		self.assertEqual(recovered, [])
+		qbt.rename_file.assert_not_called()
+		qbt.rename_folder.assert_not_called()
 
 
 class FinalizeRepointTests(unittest.TestCase):

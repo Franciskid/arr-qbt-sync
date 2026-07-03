@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -506,6 +507,8 @@ def common_root(file_names):
 		return ""
 	if any(len(parts) < 2 for parts in split_names):
 		return ""
+	if len(split_names) == 1:
+		return "/".join(split_names[0][:-1])
 
 	prefix = []
 	for parts in zip(*split_names):
@@ -913,6 +916,156 @@ def path_is_currently_tracked(app_name, path_arr):
 	return True
 
 
+def missing_radarr_movies_by_download_id(db_path=Path("/config/radarr.db")):
+	if not db_path.exists():
+		log(f"Radarr recovery skipped; database not found: {db_path}")
+		return {}
+	try:
+		connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+		try:
+			rows = connection.execute(
+				"""
+				select lower(h.DownloadId), m.Id, m.Path, mm.Title, mm.Year
+				from History h
+				join Movies m on m.Id = h.MovieId
+				join MovieMetadata mm on mm.Id = m.MovieMetadataId
+				where h.DownloadId is not null
+				  and h.DownloadId != ''
+				  and h.EventType = 1
+				  and m.MovieFileId = 0
+				order by h.Date desc
+				"""
+			).fetchall()
+		finally:
+			connection.close()
+	except sqlite3.Error as error:
+		log(f"Radarr recovery skipped; unable to read database: {error}")
+		return {}
+
+	movies = {}
+	for download_id, movie_id, path_arr, title, year in rows:
+		movies.setdefault(download_id, {
+			"id": movie_id,
+			"path_arr": path_arr,
+			"title": title,
+			"year": year,
+		})
+	return movies
+
+
+def qbt_video_files(files):
+	return [item for item in files if is_video_file(item.get("name", ""))]
+
+
+def recover_missing_radarr_downloads(qbt, db_path=Path("/config/radarr.db")):
+	movies_by_download_id = missing_radarr_movies_by_download_id(db_path)
+	if not movies_by_download_id:
+		return []
+
+	recovered_movie_ids = []
+	for torrent in qbt.get_torrents():
+		download_id = torrent.get("hash", "").lower()
+		movie = movies_by_download_id.get(download_id)
+		if not movie:
+			continue
+		if torrent.get("progress", 0) < 0.9999:
+			log(f"Radarr recovery skipped incomplete torrent: {torrent.get('name', download_id)}")
+			continue
+
+		files = qbt.get_files(download_id)
+		video_files = qbt_video_files(files)
+		if len(video_files) != 1:
+			log(
+				"Radarr recovery skipped torrent with unexpected video count "
+				f"({len(video_files)}): {torrent.get('name', download_id)}"
+			)
+			continue
+
+		try:
+			library_root_qbt = qbt_library_root_for_arr_path(movie["path_arr"])
+			target_root_qbt = arr_to_qbt(movie["path_arr"])
+		except ValueError as error:
+			log(f"Radarr recovery skipped {movie['title']}: {error}")
+			continue
+
+		desired_root_rel = os.path.relpath(target_root_qbt, library_root_qbt).replace("\\", "/")
+		current_rel = video_files[0].get("name", "").lstrip("/")
+		desired_rel = desired_root_rel.rstrip("/") + "/" + os.path.basename(current_rel)
+		old_root = common_root([item.get("name", "") for item in files])
+
+		repointed = True
+		if old_root and old_root != desired_root_rel and current_rel.startswith(old_root + "/"):
+			repointed = qbt.rename_folder(download_id, old_root, desired_root_rel)
+		elif current_rel != desired_rel:
+			repointed = qbt.rename_file(download_id, current_rel, desired_rel)
+
+		if not repointed:
+			log(f"Radarr recovery left torrent unchanged after qBittorrent rejected re-point: {torrent.get('name', download_id)}")
+			continue
+
+		qbt.recheck(download_id)
+		torrent_after = qbt.wait_for_recheck(download_id)
+		if torrent_after.get("progress", 0) < 0.9999:
+			log(f"Radarr recovery recheck incomplete for {torrent.get('name', download_id)}")
+			continue
+		qbt.resume(download_id)
+		recovered_movie_ids.append(movie["id"])
+		log(
+			"Radarr recovery re-pointed completed download: "
+			f"{movie['title']} ({movie['year']}) -> {desired_rel}"
+		)
+
+	return recovered_movie_ids
+
+
+def radarr_api_config(config_path=Path("/config/config.xml")):
+	if not config_path.exists():
+		return None
+	try:
+		root = ET.parse(config_path).getroot()
+	except (ET.ParseError, OSError) as error:
+		log(f"Radarr rescan skipped; unable to read config.xml: {error}")
+		return None
+	api_key = root.findtext("ApiKey")
+	port = root.findtext("Port") or "7878"
+	if not api_key:
+		return None
+	return {
+		"url": f"http://127.0.0.1:{port}",
+		"api_key": api_key,
+	}
+
+
+def trigger_radarr_rescan(movie_ids, config=None):
+	if not movie_ids:
+		return False
+	config = config or radarr_api_config()
+	if not config:
+		log("Radarr rescan skipped; API config is unavailable")
+		return False
+	payload = json.dumps({
+		"name": "RescanMovie",
+		"movieIds": sorted(set(movie_ids)),
+	}).encode()
+	request = urllib.request.Request(
+		config["url"] + "/api/v3/command",
+		data=payload,
+		headers={
+			"Content-Type": "application/json",
+			"X-Api-Key": config["api_key"],
+		},
+		method="POST",
+	)
+	try:
+		with urllib.request.urlopen(request, timeout=30):
+			pass
+	except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
+		log(f"Radarr rescan request failed: {error}")
+		return False
+	log(f"Radarr rescan requested for {len(set(movie_ids))} recovered movie(s)")
+	return True
+
+
 def handle_delete_event(app_name, qbt):
 	reason = delete_reason(app_name)
 	if reason.lower() != "upgrade":
@@ -1202,6 +1355,12 @@ def finalize_transfer(app_name, qbt, download_id, state):
 
 
 def main():
+	if os.getenv("ARR_QBT_RECOVER_MISSING_RADARR", "").lower() in ("1", "true", "yes"):
+		qbt = QBittorrentClient()
+		qbt.login()
+		trigger_radarr_rescan(recover_missing_radarr_downloads(qbt))
+		return
+
 	app_name = detect_app()
 	if not app_name:
 		fail("Could not detect Sonarr or Radarr environment")
