@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import sqlite3
@@ -684,6 +685,74 @@ def match_current_relative(file_names, desired_rel):
 	raise ValueError(f"Unable to uniquely match torrent file for desired path: {desired_rel}")
 
 
+def qbt_relative_path(path_qbt, base_qbt):
+	if not path_qbt or not base_qbt:
+		return ""
+	rel = posixpath.relpath(path_qbt, base_qbt).replace("\\", "/")
+	if rel == "." or rel == ".." or rel.startswith("../"):
+		return ""
+	return rel
+
+
+def replace_relative_root(path_rel, old_root, new_root):
+	if path_rel == old_root:
+		return new_root
+	if path_rel.startswith(old_root + "/"):
+		return new_root + path_rel[len(old_root):]
+	return path_rel
+
+
+def pre_rename_files_with_imported_names(
+	qbt,
+	download_id,
+	file_names,
+	mappings,
+	old_root,
+	desired_root_rel,
+	source_base_qbt,
+	library_root_qbt,
+):
+	if not old_root or not desired_root_rel or old_root == desired_root_rel:
+		return True
+	if is_video_file(old_root):
+		return True
+
+	repoint_complete = True
+	for mapping in mappings:
+		source_rel = qbt_relative_path(mapping["source_path_qbt"], source_base_qbt)
+		if not source_rel or source_rel not in file_names:
+			continue
+		if source_rel == old_root or not source_rel.startswith(old_root + "/"):
+			continue
+
+		desired_rel = qbt_relative_path(mapping["imported_path_qbt"], library_root_qbt)
+		if not desired_rel:
+			desired_rel = os.path.relpath(mapping["imported_path_qbt"], library_root_qbt).replace("\\", "/")
+
+		desired_with_old_root = replace_relative_root(
+			desired_rel,
+			desired_root_rel,
+			old_root,
+		)
+		if desired_with_old_root == desired_rel:
+			desired_with_old_root = old_root.rstrip("/") + "/" + os.path.basename(desired_rel)
+		if source_rel == desired_with_old_root:
+			continue
+		if desired_with_old_root in file_names:
+			log(
+				"Skipping pre-folder file rename; destination already exists in torrent: "
+				f"{source_rel} -> {desired_with_old_root}"
+			)
+			repoint_complete = False
+			continue
+
+		if qbt.rename_file(download_id, source_rel, desired_with_old_root):
+			file_names[file_names.index(source_rel)] = desired_with_old_root
+		else:
+			repoint_complete = False
+	return repoint_complete
+
+
 def augment_state_from_target_files(state, qbt_files):
 	target_root = Path(state["target_root_arr"])
 	if not target_root.exists():
@@ -988,30 +1057,44 @@ def finalize_transfer(app_name, qbt, download_id, state):
 	# we would break seeding and leave Arr pointing at a relocated file.
 	repoint_complete = True
 
-	if old_root and desired_root_rel and old_root != desired_root_rel:
+	repoint_complete = pre_rename_files_with_imported_names(
+		qbt,
+		download_id,
+		file_names,
+		mappings,
+		old_root,
+		desired_root_rel,
+		torrent.get("save_path", ""),
+		library_root_qbt,
+	)
+
+	if repoint_complete and old_root and desired_root_rel and old_root != desired_root_rel:
 		if qbt.rename_folder(download_id, old_root, desired_root_rel):
 			file_names = [
-				desired_root_rel + name[len(old_root):] if name == old_root or name.startswith(old_root + "/") else name
+				replace_relative_root(name, old_root, desired_root_rel)
 				for name in file_names
 			]
 		else:
 			repoint_complete = False
 
-	for mapping in mappings:
-		desired_rel = os.path.relpath(mapping["imported_path_qbt"], library_root_qbt).replace("\\", "/")
-		try:
-			current_rel = match_current_relative(file_names, desired_rel)
-		except ValueError as error:
-			log(f"Skipping file re-point: {error}")
-			repoint_complete = False
-			continue
-		if current_rel != desired_rel:
-			if qbt.rename_file(download_id, current_rel, desired_rel):
-				file_names[file_names.index(current_rel)] = desired_rel
-			else:
+	if repoint_complete:
+		for mapping in mappings:
+			desired_rel = os.path.relpath(mapping["imported_path_qbt"], library_root_qbt).replace("\\", "/")
+			try:
+				current_rel = match_current_relative(file_names, desired_rel)
+			except ValueError as error:
+				log(f"Skipping file re-point: {error}")
 				repoint_complete = False
+				continue
+			if current_rel != desired_rel:
+				if qbt.rename_file(download_id, current_rel, desired_rel):
+					file_names[file_names.index(current_rel)] = desired_rel
+				else:
+					repoint_complete = False
+	else:
+		log("Skipping remaining folder/file re-point because a prior re-point step failed")
 
-	if location_changed:
+	if repoint_complete and location_changed:
 		qbt.stop(download_id)
 		qbt.set_location(download_id, library_root_qbt)
 		torrent = qbt.wait_for_location_settle(download_id, library_root_qbt)
@@ -1019,6 +1102,8 @@ def finalize_transfer(app_name, qbt, download_id, state):
 			f"qBittorrent location settle: save_path={torrent.get('save_path')} "
 			f"state={torrent.get('state')}"
 		)
+	elif location_changed:
+		log("Skipping qBittorrent location change because file re-point is incomplete")
 
 	if not repoint_complete:
 		log(

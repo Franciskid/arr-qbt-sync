@@ -386,6 +386,89 @@ class FinalizeRepointTests(unittest.TestCase):
 		clear_state.assert_not_called()
 		qbt.recheck.assert_called_once()
 
+	def test_sonarr_source_file_is_renamed_before_folder_repoint(self):
+		old_root = "www.UIndex.org    -    Notes from the Last Row S01E01 Episode 1 1080p NF WEB-DL DUAL DDP5 1 Atmos H 264-Kitsune"
+		source_name = "Notes from the Last Row S01E01 Episode 1 1080p NF WEB-DL DUAL DDP5 1 Atmos H 264-Kitsune.mkv"
+		imported_name = "Notes from the Last Row S01E01 Episode 1 1080p NF WEB-DL DUAL DDP5 1 Atmos.mkv"
+		state = {
+			"source_folder_arr": f"/tv6/{old_root}",
+			"target_root_arr": "/tv6/Notes from the Last Row/Season 1",
+			"target_root_qbt": "/media6/TV Shows/Notes from the Last Row/Season 1",
+			"library_root_qbt": "/media6/TV Shows",
+			"library_item_root_arr": "/tv6/Notes from the Last Row",
+			"mappings": [
+				arr_qbt_sync.build_mapping(
+					f"/tv6/{old_root}/{source_name}",
+					f"/tv6/Notes from the Last Row/Season 1/{imported_name}",
+				)
+			],
+		}
+		qbt = mock.Mock()
+		qbt.get_torrent.return_value = {"save_path": "/media6/TV Shows", "state": "stalledUP", "progress": 1}
+		qbt.get_files.return_value = [
+			{"name": f"{old_root}/{source_name}"},
+			{"name": f"{old_root}/{source_name}.nfo"},
+		]
+		qbt.rename_file.return_value = True
+		qbt.rename_folder.return_value = True
+		qbt.wait_for_recheck.return_value = {"progress": 1}
+
+		with mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "imported_videos_are_present", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "clear_state"), \
+			mock.patch.object(arr_qbt_sync, "trigger_jellyfin_scan"):
+			arr_qbt_sync.finalize_transfer("sonarr", qbt, "hash", state)
+
+		qbt.rename_file.assert_called_once_with(
+			"hash",
+			f"{old_root}/{source_name}",
+			f"{old_root}/{imported_name}",
+		)
+		self.assertLess(
+			qbt.method_calls.index(mock.call.rename_file("hash", f"{old_root}/{source_name}", f"{old_root}/{imported_name}")),
+			qbt.method_calls.index(mock.call.rename_folder("hash", old_root, "Notes from the Last Row/Season 1")),
+		)
+
+	def test_failed_pre_folder_rename_does_not_rename_folder_or_location(self):
+		state = {
+			"source_folder_arr": "/tv6/Release.S01",
+			"target_root_arr": "/tv1/Show/Season 1",
+			"target_root_qbt": "/Media/TV Shows/Show/Season 1",
+			"library_root_qbt": "/Media/TV Shows",
+			"library_item_root_arr": "/tv1/Show",
+			"mappings": [
+				arr_qbt_sync.build_mapping(
+					"/tv6/Release.S01/source-name.mkv",
+					"/tv1/Show/Season 1/imported-name.mkv",
+				)
+			],
+		}
+		qbt = mock.Mock()
+		qbt.get_torrent.return_value = {"save_path": "/media6/TV Shows", "state": "stalledUP", "progress": 1}
+		qbt.get_files.return_value = [
+			{"name": "Release.S01/source-name.mkv"},
+			{"name": "Release.S01/source-name.nfo"},
+		]
+		qbt.rename_file.return_value = False
+		qbt.wait_for_recheck.return_value = {"progress": 1}
+
+		with mock.patch.object(arr_qbt_sync, "move_remaining_source_items") as move_remaining, \
+			mock.patch.object(arr_qbt_sync, "remove_source_folder") as remove_source, \
+			mock.patch.object(arr_qbt_sync, "clear_state") as clear_state:
+			arr_qbt_sync.finalize_transfer("sonarr", qbt, "hash", state)
+
+		qbt.rename_file.assert_called_once_with(
+			"hash",
+			"Release.S01/source-name.mkv",
+			"Release.S01/imported-name.mkv",
+		)
+		qbt.rename_folder.assert_not_called()
+		qbt.set_location.assert_not_called()
+		move_remaining.assert_not_called()
+		remove_source.assert_not_called()
+		clear_state.assert_not_called()
+
 	def test_successful_finalize_triggers_jellyfin_scan_after_clearing_state(self):
 		qbt = mock.Mock()
 		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
@@ -441,7 +524,10 @@ class FinalizeRepointTests(unittest.TestCase):
 		]
 		qbt = mock.Mock()
 		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
-		qbt.get_files.return_value = [{"name": "Movie.RELEASE/Movie.RELEASE.mkv"}]
+		qbt.get_files.return_value = [
+			{"name": "Movie.RELEASE/Movie.RELEASE.mkv"},
+			{"name": "Movie.RELEASE/poster.jpg"},
+		]
 		qbt.rename_folder.return_value = True
 		qbt.wait_for_location_settle.return_value = {"save_path": "/Media/Movies", "state": "stoppedUP"}
 		qbt.wait_for_recheck.return_value = {"progress": 1}
