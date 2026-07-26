@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import filecmp
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ LOG_DIR = Path(os.getenv("ARR_QBT_SYNC_STATE_DIR", "/config/arr-qbt-sync"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 RECHECK_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_RECHECK_TIMEOUT_SECONDS", "1800"))
 LOCATION_SETTLE_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_LOCATION_SETTLE_TIMEOUT_SECONDS", "300"))
+ROOT_LEVEL_RENAME_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", "120"))
 
 _logger = logging.getLogger("arr_qbt_sync")
 _logger.setLevel(logging.DEBUG)
@@ -414,6 +416,30 @@ def same_file(left, right):
 		return False
 
 
+def same_content(left, right):
+	"""Compare two regular files fully before replacing one with the other."""
+	try:
+		return (
+			Path(left).is_file()
+			and Path(right).is_file()
+			and filecmp.cmp(str(left), str(right), shallow=False)
+		)
+	except OSError:
+		return False
+
+
+def wait_for_root_level_move(source, destination, timeout_seconds=None):
+	"""Wait for qBittorrent's asynchronous rename to finish on disk."""
+	if timeout_seconds is None:
+		timeout_seconds = ROOT_LEVEL_RENAME_TIMEOUT_SECONDS
+	deadline = time.time() + timeout_seconds
+	while time.time() < deadline:
+		if not Path(source).exists() and Path(destination).is_file():
+			return True
+		time.sleep(1)
+	return not Path(source).exists() and Path(destination).is_file()
+
+
 def imported_match_for_source(source_path, mappings):
 	for mapping in mappings:
 		if Path(mapping["source_path_arr"]) == Path(source_path):
@@ -565,6 +591,77 @@ def remove_root_level_source_links(source_folder, mappings):
 			continue
 		source.unlink()
 		log(f"Removed imported root-level hardlink: {source}")
+
+
+def root_level_source_relative(mapping, file_names, source_base_qbt):
+	"""Return the torrent-relative name for a root-level Arr source file."""
+	source_rel = qbt_relative_path(mapping["source_path_qbt"], source_base_qbt)
+	if source_rel and "/" not in source_rel and source_rel in file_names:
+		return source_rel
+	return None
+
+
+def repoint_root_level_file(qbt, download_id, current_rel, desired_rel, mapping):
+	"""
+	Repoint a single root-level torrent file when Arr already copied it.
+
+	qBittorrent cannot rename over an existing imported copy. Move that copy to
+	a temporary name only after a full content comparison, let qBittorrent move
+	the original file and update its torrent path, then remove the temporary
+	copy. Restore the copy if qBittorrent rejects the rename.
+	"""
+	source = Path(mapping["source_path_arr"])
+	imported = Path(mapping["imported_path_arr"])
+	qbt_destination = source.parent / desired_rel
+	backup = None
+	move_succeeded = False
+
+	if imported.exists():
+		if not source.is_file() or not same_content(source, imported):
+			log(
+				"Root-level cleanup blocked; source and imported files differ: "
+				f"{source} -> {imported}"
+			)
+			return False
+		backup = imported.with_name(f".{imported.name}.arr-qbt-sync-{download_id}.bak")
+		try:
+			if backup.exists():
+				backup.unlink()
+			os.replace(imported, backup)
+		except OSError as error:
+			log(f"Root-level cleanup blocked; could not stage imported copy: {error}")
+			return False
+
+	try:
+		qbt.stop(download_id)
+		renamed = qbt.rename_file(download_id, current_rel, desired_rel)
+		if not renamed:
+			return False
+		if not wait_for_root_level_move(source, qbt_destination):
+			log(
+				"Root-level cleanup blocked; qBittorrent acknowledged rename but "
+				f"the source-volume move did not settle: {source} -> {qbt_destination}"
+			)
+			return False
+		move_succeeded = True
+	except OSError as error:
+		log(f"Root-level cleanup blocked; qBittorrent rename failed locally: {error}")
+		return False
+	finally:
+		if backup is not None and backup.exists():
+			if move_succeeded or imported.exists():
+				try:
+					backup.unlink()
+				except OSError as error:
+					log(f"Root-level cleanup warning; temporary backup remains: {error}")
+			else:
+				try:
+					os.replace(backup, imported)
+					log(f"Restored staged imported copy after failed qBittorrent rename: {imported}")
+				except OSError as error:
+					log(f"Root-level cleanup error; could not restore imported copy: {error}")
+
+	return True
 
 
 def common_root(file_names):
@@ -1331,11 +1428,31 @@ def finalize_transfer(app_name, qbt, download_id, state):
 			try:
 				current_rel = match_current_relative(file_names, desired_rel)
 			except ValueError as error:
-				log(f"Skipping file re-point: {error}")
-				repoint_complete = False
-				continue
+				current_rel = root_level_source_relative(
+					mapping,
+					file_names,
+					torrent.get("save_path", ""),
+				) if is_arr_root_path(source_folder_arr) else None
+				if current_rel is None:
+					log(f"Skipping file re-point: {error}")
+					repoint_complete = False
+					continue
+				log(
+					"Matched root-level torrent file from event source path: "
+					f"{current_rel} -> {desired_rel}"
+				)
 			if current_rel != desired_rel:
-				if qbt.rename_file(download_id, current_rel, desired_rel):
+				if is_arr_root_path(source_folder_arr) and "/" not in current_rel:
+					renamed = repoint_root_level_file(
+						qbt,
+						download_id,
+						current_rel,
+						desired_rel,
+						mapping,
+					)
+				else:
+					renamed = qbt.rename_file(download_id, current_rel, desired_rel)
+				if renamed:
 					if "/" not in current_rel and is_arr_root_path(source_folder_arr):
 						move_matching_sidecars(
 							source_folder_arr,

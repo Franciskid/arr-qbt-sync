@@ -92,6 +92,118 @@ class RootLinkCleanupTests(unittest.TestCase):
 			self.assertTrue(source.exists())
 
 
+class RootLevelRepointTests(unittest.TestCase):
+	def _mapping(self, root, source_name, imported_name):
+		return {
+			"source_path_arr": str(root / source_name),
+			"source_path_qbt": f"/media6/TV Shows/{source_name}",
+			"imported_path_arr": str(root / "The Walking Dead - Dead City" / "Season 3" / imported_name),
+			"imported_path_qbt": f"/media6/TV Shows/The Walking Dead - Dead City/Season 3/{imported_name}",
+		}
+
+	def test_replaces_identical_imported_copy_with_qbittorrent_file(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source_name = "The.Walking.Dead.Dead.City.S03E01.1080p.WEB.h264-ETHEL[EZTVx.to].mkv"
+			imported_name = "The Walking Dead Dead City S03E01 1080p WEB h264-ETHEL.mkv"
+			source = root / source_name
+			imported = root / "The Walking Dead - Dead City" / "Season 3" / imported_name
+			imported.parent.mkdir(parents=True)
+			source.write_bytes(b"walking-dead-city")
+			imported.write_bytes(source.read_bytes())
+			mapping = self._mapping(root, source_name, imported_name)
+			qbt = mock.Mock()
+
+			def rename_file(_download_id, _current_rel, _desired_rel):
+				source.rename(imported)
+				return True
+
+			qbt.rename_file.side_effect = rename_file
+
+			result = arr_qbt_sync.repoint_root_level_file(
+				qbt,
+				"f01940f14e5b7300caf464d07fe1481af512cfd7",
+				source_name,
+				f"The Walking Dead - Dead City/Season 3/{imported_name}",
+				mapping,
+			)
+
+			self.assertTrue(result)
+			self.assertFalse(source.exists())
+			self.assertEqual(imported.read_bytes(), b"walking-dead-city")
+			self.assertEqual(list(imported.parent.glob(".*.arr-qbt-sync-*.bak")), [])
+			qbt.stop.assert_called_once_with("f01940f14e5b7300caf464d07fe1481af512cfd7")
+
+	def test_root_level_repoint_restores_copy_when_qbittorrent_rejects(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source_name = "The.Walking.Dead.Dead.City.S03E01.1080p.WEB.h264-ETHEL[EZTVx.to].mkv"
+			imported_name = "The Walking Dead Dead City S03E01 1080p WEB h264-ETHEL.mkv"
+			source = root / source_name
+			imported = root / "The Walking Dead - Dead City" / "Season 3" / imported_name
+			imported.parent.mkdir(parents=True)
+			source.write_bytes(b"same-video")
+			imported.write_bytes(source.read_bytes())
+			mapping = self._mapping(root, source_name, imported_name)
+			qbt = mock.Mock()
+			qbt.rename_file.return_value = False
+
+			result = arr_qbt_sync.repoint_root_level_file(
+				qbt, "hash", source_name, f"The Walking Dead - Dead City/Season 3/{imported_name}", mapping
+			)
+
+			self.assertFalse(result)
+			self.assertEqual(source.read_bytes(), b"same-video")
+			self.assertEqual(imported.read_bytes(), b"same-video")
+			self.assertEqual(list(imported.parent.glob(".*.arr-qbt-sync-*.bak")), [])
+
+	def test_root_level_repoint_refuses_different_imported_copy(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source_name = "The.Walking.Dead.Dead.City.S03E01.1080p.WEB.h264-ETHEL[EZTVx.to].mkv"
+			imported_name = "The Walking Dead Dead City S03E01 1080p WEB h264-ETHEL.mkv"
+			source = root / source_name
+			imported = root / "The Walking Dead - Dead City" / "Season 3" / imported_name
+			imported.parent.mkdir(parents=True)
+			source.write_bytes(b"source-video")
+			imported.write_bytes(b"different-video")
+			mapping = self._mapping(root, source_name, imported_name)
+			qbt = mock.Mock()
+
+			result = arr_qbt_sync.repoint_root_level_file(
+				qbt, "hash", source_name, f"The Walking Dead - Dead City/Season 3/{imported_name}", mapping
+			)
+
+			self.assertFalse(result)
+			self.assertTrue(source.exists())
+			self.assertTrue(imported.exists())
+			qbt.stop.assert_not_called()
+
+	def test_root_level_repoint_rejects_ack_without_physical_move(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source_name = "The.Walking.Dead.Dead.City.S03E01.1080p.WEB.h264-ETHEL[EZTVx.to].mkv"
+			imported_name = "The Walking Dead Dead City S03E01 1080p WEB h264-ETHEL.mkv"
+			source = root / source_name
+			imported = root / "The Walking Dead - Dead City" / "Season 3" / imported_name
+			imported.parent.mkdir(parents=True)
+			source.write_bytes(b"same-video")
+			imported.write_bytes(source.read_bytes())
+			mapping = self._mapping(root, source_name, imported_name)
+			qbt = mock.Mock()
+			qbt.rename_file.return_value = True
+
+			with mock.patch.object(arr_qbt_sync, "ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", 0):
+				result = arr_qbt_sync.repoint_root_level_file(
+					qbt, "hash", source_name, f"The Walking Dead - Dead City/Season 3/{imported_name}", mapping
+				)
+
+			self.assertFalse(result)
+			self.assertTrue(source.exists())
+			self.assertTrue(imported.exists())
+			self.assertEqual(list(imported.parent.glob(".*.arr-qbt-sync-*.bak")), [])
+
+
 class SidecarMoveTests(unittest.TestCase):
 	def test_moves_matching_root_sidecars_only(self):
 		with tempfile.TemporaryDirectory() as temp_dir:
@@ -814,7 +926,8 @@ class FinalizeRepointTests(unittest.TestCase):
 		qbt.rename_file.return_value = True
 		qbt.wait_for_recheck.return_value = {"progress": 1}
 
-		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars, \
+		with mock.patch.object(arr_qbt_sync, "repoint_root_level_file", return_value=True) as repoint_root_level, \
+			mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars, \
 			mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=True), \
 			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
 			mock.patch.object(arr_qbt_sync, "imported_videos_are_present", return_value=True), \
@@ -822,16 +935,86 @@ class FinalizeRepointTests(unittest.TestCase):
 			mock.patch.object(arr_qbt_sync, "trigger_jellyfin_scan"):
 			arr_qbt_sync.finalize_transfer("radarr", qbt, "hash", state)
 
-		qbt.rename_file.assert_called_once_with(
+		repoint_root_level.assert_called_once_with(
+			qbt,
 			"hash",
 			"movie.mkv",
 			"Movie (2026)/movie.mkv",
+			state["mappings"][0],
 		)
 		move_sidecars.assert_called_once_with(
 			"/movies6",
 			"/movies6/Movie (2026)",
 			"movie.mkv",
 		)
+
+	def test_sonarr_walking_dead_root_level_copy_is_replaced_and_source_removed(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source_name = "The.Walking.Dead.Dead.City.S03E01.1080p.WEB.h264-ETHEL[EZTVx.to].mkv"
+			imported_name = "The Walking Dead Dead City S03E01 1080p WEB h264-ETHEL.mkv"
+			source = root / source_name
+			imported = root / "The Walking Dead - Dead City" / "Season 3" / imported_name
+			imported.parent.mkdir(parents=True)
+			source.write_bytes(b"walking-dead-city")
+			imported.write_bytes(source.read_bytes())
+
+			state = {
+				"source_folder_arr": str(root),
+				"target_root_arr": str(imported.parent),
+				"target_root_qbt": "/qbt/TV Shows/The Walking Dead - Dead City/Season 3",
+				"library_root_qbt": "/qbt/TV Shows",
+				"library_item_root_arr": str(imported.parent.parent),
+				"mappings": [
+					{
+						"source_path_arr": str(source),
+						"source_path_qbt": "/qbt/TV Shows/" + source_name,
+						"imported_path_arr": str(imported),
+						"imported_path_qbt": "/qbt/TV Shows/The Walking Dead - Dead City/Season 3/" + imported_name,
+					}
+				],
+			}
+			qbt = mock.Mock()
+			qbt.get_torrent.return_value = {
+				"save_path": "/qbt/TV Shows",
+				"state": "stalledUP",
+				"progress": 1,
+			}
+			qbt.get_files.return_value = [{"name": source_name}]
+
+			def rename_file(_download_id, current_rel, desired_rel):
+				self.assertEqual(current_rel, source_name)
+				self.assertEqual(
+					desired_rel,
+					"The Walking Dead - Dead City/Season 3/" + imported_name,
+				)
+				source.rename(imported)
+				return True
+
+			qbt.rename_file.side_effect = rename_file
+			qbt.wait_for_recheck.return_value = {"progress": 1}
+
+			with mock.patch.dict(
+				arr_qbt_sync.ARR_TO_QBT_PATHS,
+				{str(root): "/qbt/TV Shows"},
+				clear=True,
+			), mock.patch.object(arr_qbt_sync, "clear_state") as clear_state, \
+				mock.patch.object(arr_qbt_sync, "trigger_jellyfin_scan") as trigger_scan:
+				arr_qbt_sync.finalize_transfer(
+					"sonarr",
+					qbt,
+					"f01940f14e5b7300caf464d07fe1481af512cfd7",
+					state,
+				)
+
+			self.assertFalse(source.exists())
+			self.assertEqual(imported.read_bytes(), b"walking-dead-city")
+			self.assertEqual(list(imported.parent.glob(".*.arr-qbt-sync-*.bak")), [])
+			qbt.stop.assert_called_once_with("f01940f14e5b7300caf464d07fe1481af512cfd7")
+			qbt.recheck.assert_called_once_with("f01940f14e5b7300caf464d07fe1481af512cfd7")
+			qbt.resume.assert_called_once_with("f01940f14e5b7300caf464d07fe1481af512cfd7")
+			clear_state.assert_called_once_with("sonarr", "f01940f14e5b7300caf464d07fe1481af512cfd7")
+			trigger_scan.assert_called_once_with(str(imported.parent.parent))
 
 	def test_cleanup_warning_does_not_preserve_state_when_source_is_gone(self):
 		qbt = mock.Mock()
