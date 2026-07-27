@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -43,6 +44,56 @@ class PathMappingTests(unittest.TestCase):
 			"Release.Name",
 		)
 		self.assertEqual(arr_qbt_sync.common_root(["movie.mkv"]), "")
+
+	def test_sonarr_episode_count_excludes_featurette_videos(self):
+		files = [
+			{"name": f"Moon Knight S01/Moon Knight - S01E{episode:02d}.mkv"}
+			for episode in range(1, 7)
+		]
+		files.extend([
+			{"name": "Moon Knight S01/Featurettes/Deleted Scenes.mkv"},
+			{"name": "Moon Knight S01/Featurettes/Gag Reel.mkv"},
+			{"name": "Moon Knight S01/Featurettes/Making Of.mkv"},
+			{"name": "Moon Knight S01/Featurettes/Egyptology.mkv"},
+		])
+
+		self.assertEqual(arr_qbt_sync.torrent_video_count(files), 10)
+		self.assertEqual(arr_qbt_sync.sonarr_episode_video_count(files), 6)
+
+	def test_sonarr_episode_count_supports_common_multi_episode_names(self):
+		files = [
+			{"name": "Show.S01E01E02.mkv"},
+			{"name": "Show.1x03.mkv"},
+			{"name": "Extras/Interview.mkv"},
+		]
+		self.assertEqual(arr_qbt_sync.sonarr_episode_video_count(files), 2)
+
+
+class SonarrEventTests(unittest.TestCase):
+	def test_collects_final_season_pack_event_with_authoritative_file_count(self):
+		imported_paths = [
+			f"/tv6/Moon Knight/Season 1/Moon Knight - S01E{episode:02d}.mkv"
+			for episode in range(1, 7)
+		]
+		environment = {
+			"sonarr_eventtype": "Download",
+			"sonarr_download_client": "qBittorrent",
+			"sonarr_download_id": "A1CD431CDB26C7F5B28D44031ED396A9A712B283",
+			"sonarr_episodefile_count": "6",
+			"sonarr_episodefile_paths": "|".join(imported_paths),
+			"sonarr_sourcepath": "/tv6/Moon Knight Release",
+			"sonarr_destinationpath": "/tv6/Moon Knight/Season 1",
+			"sonarr_series_path": "/tv6/Moon Knight",
+		}
+
+		with mock.patch.dict(os.environ, environment, clear=True):
+			event = arr_qbt_sync.collect_event("sonarr")
+
+		self.assertTrue(event["completion_event"])
+		self.assertEqual(event["expected_import_count"], 6)
+		self.assertEqual(event["imported_paths_arr"], imported_paths)
+		self.assertEqual(event["source_folder_arr"], "/tv6/Moon Knight Release")
+		self.assertEqual(event["target_root_arr"], "/tv6/Moon Knight/Season 1")
 
 
 class RootLinkCleanupTests(unittest.TestCase):
@@ -1015,6 +1066,147 @@ class FinalizeRepointTests(unittest.TestCase):
 			qbt.resume.assert_called_once_with("f01940f14e5b7300caf464d07fe1481af512cfd7")
 			clear_state.assert_called_once_with("sonarr", "f01940f14e5b7300caf464d07fe1481af512cfd7")
 			trigger_scan.assert_called_once_with(str(imported.parent.parent))
+
+	def test_moon_knight_season_pack_workflow_moves_extras_and_removes_release_folder(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir) / "TV Shows"
+			source = root / "Moon Knight (2022) Season 1 S01 (1080p BluRay x265 Silence)"
+			target = root / "Moon Knight" / "Season 1"
+			source.mkdir(parents=True)
+			target.mkdir(parents=True)
+			episode_names = [
+				f"Moon Knight (2022) - S01E{episode:02d} - Episode {episode}.mkv"
+				for episode in range(1, 7)
+			]
+			extra_names = [
+				"Featurettes/Assembled - The Making of Moon Knight.mkv",
+				"Featurettes/Deleted Scenes.mkv",
+				"Featurettes/Egyptolog.mkv",
+				"Featurettes/Gag Reel.mkv",
+			]
+			for index, name in enumerate(episode_names + extra_names, start=1):
+				path = source / name
+				path.parent.mkdir(parents=True, exist_ok=True)
+				path.write_bytes(f"moon-knight-video-{index}".encode())
+
+			old_root = source.name
+
+			class FilesystemQbt:
+				def __init__(self):
+					self.file_names = [
+						f"{old_root}/{name}"
+						for name in episode_names + extra_names
+					]
+					self.rename_folder_calls = 0
+					self.recheck_calls = 0
+					self.resume_calls = 0
+
+				def login(self):
+					return None
+
+				def get_files(self, _download_id):
+					return [{"name": name} for name in self.file_names]
+
+				def get_torrent(self, _download_id):
+					return {
+						"save_path": "/qbt/TV Shows",
+						"state": "stalledUP",
+						"progress": 1,
+					}
+
+				def rename_file(self, _download_id, old_path, new_path):
+					old = root / old_path
+					new = root / new_path
+					new.parent.mkdir(parents=True, exist_ok=True)
+					old.rename(new)
+					self.file_names[self.file_names.index(old_path)] = new_path
+					return True
+
+				def rename_folder(self, _download_id, old_path, new_path):
+					self.rename_folder_calls += 1
+					old = root / old_path
+					new = root / new_path
+					for item in sorted(old.rglob("*")):
+						if not item.is_file():
+							continue
+						destination = new / item.relative_to(old)
+						destination.parent.mkdir(parents=True, exist_ok=True)
+						if destination.exists():
+							self.assert_same_content(item, destination)
+							item.unlink()
+						else:
+							item.rename(destination)
+					shutil.rmtree(old)
+					self.file_names = [
+						arr_qbt_sync.replace_relative_root(name, old_path, new_path)
+						for name in self.file_names
+					]
+					return True
+
+				@staticmethod
+				def assert_same_content(left, right):
+					if left.read_bytes() != right.read_bytes():
+						raise AssertionError(f"qBittorrent destination differs: {right}")
+
+				def recheck(self, _download_id):
+					self.recheck_calls += 1
+
+				def wait_for_recheck(self, _download_id):
+					return {"progress": 1}
+
+				def resume(self, _download_id):
+					self.resume_calls += 1
+
+			qbt = FilesystemQbt()
+			state_root = Path(temp_dir) / "state"
+
+			def state_dir(app_name):
+				path = state_root / app_name
+				path.mkdir(parents=True, exist_ok=True)
+				return path
+
+			base_env = {
+				"sonarr_eventtype": "Download",
+				"sonarr_download_client": "qBittorrent",
+				"sonarr_download_id": "A1CD431CDB26C7F5B28D44031ED396A9A712B283",
+				"sonarr_episodefile_sourcefolder": str(source),
+				"sonarr_series_path": str(root / "Moon Knight"),
+			}
+			with mock.patch.dict(
+				arr_qbt_sync.ARR_TO_QBT_PATHS,
+				{str(root): "/qbt/TV Shows"},
+				clear=True,
+			), mock.patch.object(
+				arr_qbt_sync, "QBittorrentClient", return_value=qbt
+			), mock.patch.object(
+				arr_qbt_sync, "ensure_state_dir", side_effect=state_dir
+			), mock.patch.object(
+				arr_qbt_sync, "trigger_jellyfin_scan"
+			) as trigger_scan:
+				for index, name in enumerate(episode_names, start=1):
+					imported = target / name
+					imported.write_bytes((source / name).read_bytes())
+					event_env = {
+						**base_env,
+						"sonarr_episodefile_sourcepath": str(source / name),
+						"sonarr_episodefile_path": str(imported),
+					}
+					with mock.patch.dict(os.environ, event_env, clear=False):
+						arr_qbt_sync.main()
+					if index < 6:
+						self.assertTrue(source.exists())
+						self.assertEqual(qbt.rename_folder_calls, 0)
+
+			self.assertFalse(source.exists())
+			for name in episode_names + extra_names:
+				self.assertTrue((target / name).is_file(), name)
+			self.assertEqual(qbt.rename_folder_calls, 1)
+			self.assertEqual(qbt.recheck_calls, 1)
+			self.assertEqual(qbt.resume_calls, 1)
+			self.assertFalse(
+				(state_root / "sonarr" / "a1cd431cdb26c7f5b28d44031ed396a9a712b283.json").exists()
+			)
+			trigger_scan.assert_called_once_with(str(root / "Moon Knight"))
 
 	def test_cleanup_warning_does_not_preserve_state_when_source_is_gone(self):
 		qbt = mock.Mock()

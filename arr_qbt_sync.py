@@ -73,6 +73,11 @@ SIDECAR_EXTENSIONS = {
 	".webp",
 	".xml",
 }
+SONARR_EPISODE_FILE_PATTERN = re.compile(
+	r"(?i)(?:^|[ ._\-\[])"
+	r"(?:s\d{1,3}e\d{1,3}(?:e\d{1,3})*|\d{1,3}x\d{1,3})"
+	r"(?=$|[ ._\-\[])"
+)
 
 
 def log(message):
@@ -407,6 +412,24 @@ def move_matching_sidecars(source_folder, target_folder, video_name):
 
 def torrent_video_count(files):
 	return sum(1 for item in files if is_video_file(item["name"]))
+
+
+def sonarr_episode_video_count(files):
+	video_names = [item["name"] for item in files if is_video_file(item["name"])]
+	episode_names = [
+		name
+		for name in video_names
+		if SONARR_EPISODE_FILE_PATTERN.search(Path(name).name)
+	]
+	return len(episode_names) if episode_names else len(video_names)
+
+
+def expected_import_count(app_name, files, event):
+	if event.get("expected_import_count"):
+		return event["expected_import_count"]
+	if app_name == "sonarr":
+		return sonarr_episode_video_count(files)
+	return torrent_video_count(files)
 
 
 def same_file(left, right):
@@ -1316,6 +1339,25 @@ def collect_event(app_name):
 		source_folder = os.getenv("sonarr_episodefile_sourcefolder", "")
 		imported_path = os.getenv("sonarr_episodefile_path", "")
 		series_path = os.getenv("sonarr_series_path", "")
+		imported_paths = [
+			path
+			for path in os.getenv("sonarr_episodefile_paths", "").split("|")
+			if path
+		]
+		try:
+			imported_count = int(os.getenv("sonarr_episodefile_count", "0"))
+		except ValueError:
+			imported_count = 0
+		if not source_path and not source_folder and not imported_path and imported_paths:
+			return {
+				"completion_event": True,
+				"download_id": download_id,
+				"expected_import_count": imported_count or len(imported_paths),
+				"imported_paths_arr": imported_paths,
+				"source_folder_arr": os.getenv("sonarr_sourcepath", ""),
+				"target_root_arr": os.getenv("sonarr_destinationpath", ""),
+				"library_item_root_arr": series_path,
+			}
 	else:
 		source_path = os.getenv("radarr_moviefile_sourcepath", "")
 		source_folder = os.getenv("radarr_moviefile_sourcefolder", "")
@@ -1356,6 +1398,35 @@ def collect_event(app_name):
 		"library_root_qbt": qbt_library_root_for_arr_path(imported_path),
 		"library_item_root_arr": library_item_root_arr,
 	}
+
+
+def merge_sonarr_completion(state, event, qbt_files):
+	source_folder = event.get("source_folder_arr") or state.get("source_folder_arr", "")
+	target_root = event.get("target_root_arr") or state.get("target_root_arr", "")
+	library_item_root = event.get("library_item_root_arr") or state.get("library_item_root_arr", "")
+	if not source_folder or not target_root or not library_item_root:
+		return state
+
+	qbt_video_basenames = {
+		Path(item["name"]).name
+		for item in qbt_files
+		if is_video_file(item["name"])
+	}
+	for imported_path in event.get("imported_paths_arr", []):
+		if Path(imported_path).name not in qbt_video_basenames:
+			continue
+		source_path = str(Path(source_folder) / Path(imported_path).name)
+		entry = build_mapping(source_path, imported_path)
+		if entry not in state.setdefault("mappings", []):
+			state["mappings"].append(entry)
+
+	state["source_folder_arr"] = source_folder
+	state["source_folder_qbt"] = arr_to_qbt(source_folder)
+	state["target_root_arr"] = target_root
+	state["target_root_qbt"] = arr_to_qbt(target_root)
+	state["library_root_qbt"] = qbt_library_root_for_arr_path(target_root)
+	state["library_item_root_arr"] = library_item_root
+	return state
 
 
 def merge_mapping(state, event):
@@ -1594,13 +1665,15 @@ def main():
 	download_id = event["download_id"]
 
 	state = load_state(app_name, download_id)
-	state = merge_mapping(state, event)
-
 	qbt_files = qbt.get_files(download_id)
+	if event.get("completion_event"):
+		state = merge_sonarr_completion(state, event, qbt_files)
+	else:
+		state = merge_mapping(state, event)
 	if augment_state_from_target_files(state, qbt_files):
 		log(f"Recovered additional imported files for {download_id} from target folder")
 	save_state(app_name, download_id, state)
-	video_count = torrent_video_count(qbt_files)
+	video_count = expected_import_count(app_name, qbt_files, event)
 	if len(state["mappings"]) < video_count:
 		log(
 			f"Waiting for import completion for {download_id}; "
