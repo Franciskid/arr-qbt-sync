@@ -291,7 +291,7 @@ def jellyfin_scan_config():
 def jellyfin_request(config, path, method="GET"):
 	request = urllib.request.Request(
 		config["url"] + path,
-		headers={"X-Emby-Token": config["api_key"]},
+		headers={"Authorization": f'MediaBrowser Client="arr-qbt-sync", Device="arr-qbt-sync", DeviceId="arr-qbt-sync", Version="1.0", Token="{config["api_key"]}"'},
 		method=method,
 	)
 	with urllib.request.urlopen(request, timeout=30) as response:
