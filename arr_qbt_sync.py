@@ -314,6 +314,7 @@ def find_jellyfin_item_id(config, item_root_arr):
 	query = urllib.parse.urlencode({
 		"Recursive": "true",
 		"IncludeItemTypes": "Series,Movie",
+		"CollapseBoxSetItems": "false",
 		"Fields": "Path",
 		"SearchTerm": search_term,
 		"Limit": "50",
