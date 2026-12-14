@@ -478,6 +478,35 @@ class RecheckTests(unittest.TestCase):
 		self.assertEqual(result["state"], "stoppedUP")
 
 
+class QbtLoginTests(unittest.TestCase):
+	def make_client(self):
+		with mock.patch.dict(os.environ, {"ARR_QBT_USERNAME": "user", "ARR_QBT_PASSWORD": "pass"}):
+			return arr_qbt_sync.QBittorrentClient()
+
+	def test_accepts_ok_body_from_qbittorrent_5_1(self):
+		client = self.make_client()
+		with mock.patch.object(client, "_request", return_value=b"Ok."):
+			client.login()
+
+	def test_accepts_empty_body_from_qbittorrent_5_2(self):
+		client = self.make_client()
+		with mock.patch.object(client, "_request", return_value=b""):
+			client.login()
+
+	def test_rejects_fails_body_from_qbittorrent_5_1(self):
+		client = self.make_client()
+		with mock.patch.object(client, "_request", return_value=b"Fails."):
+			with self.assertRaises(SystemExit):
+				client.login()
+
+	def test_rejects_401_from_qbittorrent_5_2(self):
+		client = self.make_client()
+		error = urllib.error.HTTPError("http://qbt/api/v2/auth/login", 401, "Unauthorized", {}, None)
+		with mock.patch.object(client, "_request", side_effect=error):
+			with self.assertRaises(SystemExit):
+				client.login()
+
+
 class RenameResilienceTests(unittest.TestCase):
 	def _client(self):
 		return object.__new__(arr_qbt_sync.QBittorrentClient)

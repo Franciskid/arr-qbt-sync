@@ -746,12 +746,19 @@ class QBittorrentClient:
 			raise last_error
 
 	def login(self):
-		raw = self._request(
-			"/api/v2/auth/login",
-			method="POST",
-			data={"username": self.username, "password": self.password},
-		)
-		if raw.decode(errors="ignore").strip() != "Ok.":
+		try:
+			raw = self._request(
+				"/api/v2/auth/login",
+				method="POST",
+				data={"username": self.username, "password": self.password},
+			)
+		except urllib.error.HTTPError as error:
+			# qBittorrent 5.2+ rejects a bad login with 401, and with 403 once the
+			# address is banned after too many failures.
+			fail(f"Failed to authenticate to qBittorrent (HTTP {error.code})")
+		# Up to 5.1 the body says "Ok." or "Fails."; from 5.2 a successful login
+		# is an empty 200/204 and only the status code carries the answer.
+		if raw.decode(errors="ignore").strip() not in ("Ok.", ""):
 			fail("Failed to authenticate to qBittorrent")
 
 	def get_torrent(self, download_id):
