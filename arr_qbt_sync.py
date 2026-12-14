@@ -688,6 +688,85 @@ def repoint_root_level_file(qbt, download_id, current_rel, desired_rel, mapping)
 	return True
 
 
+def staged_copy_path(imported, download_id):
+	imported = Path(imported)
+	return imported.with_name(f".{imported.name}.arr-qbt-sync-{download_id}.bak")
+
+
+def stage_imported_copies(mappings, download_id):
+	"""
+	Move Arr's imported copies out of the way of qBittorrent's rename.
+
+	With hardlinks disabled, Arr copies a same-drive import, so the file
+	already sits where qBittorrent has to move the torrent's own file.
+	qBittorrent answers the rename with 200, but libtorrent will not overwrite
+	the copy and the torrent silently keeps its old paths. Rename each copy to
+	a hidden backup first. Return the staged (imported, backup) pairs, or None
+	when a copy cannot be replaced safely.
+	"""
+	staged = []
+	for mapping in mappings:
+		source = Path(mapping["source_path_arr"])
+		imported = Path(mapping["imported_path_arr"])
+		if source == imported or not source.is_file() or not imported.is_file():
+			continue
+		if not same_file(source, imported) and source.stat().st_size != imported.stat().st_size:
+			log(f"Re-point blocked; imported copy differs in size from the torrent file: {imported}")
+			settle_staged_copies(staged)
+			return None
+		backup = staged_copy_path(imported, download_id)
+		try:
+			if backup.exists():
+				backup.unlink()
+			os.replace(imported, backup)
+		except OSError as error:
+			log(f"Re-point blocked; could not stage imported copy {imported}: {error}")
+			settle_staged_copies(staged)
+			return None
+		staged.append((str(imported), str(backup)))
+		log(f"Staged imported copy so qBittorrent can move its own file there: {imported}")
+	return staged
+
+
+def settle_staged_copies(staged):
+	"""Drop each backup once qBittorrent's file is in place, otherwise restore it."""
+	for imported, backup in staged:
+		imported = Path(imported)
+		backup = Path(backup)
+		if not backup.exists():
+			continue
+		try:
+			if imported.exists():
+				backup.unlink()
+			else:
+				os.replace(backup, imported)
+				log(f"Restored staged imported copy: {imported}")
+		except OSError as error:
+			log(f"Could not settle staged imported copy {backup}: {error}")
+
+
+def wait_for_torrent_paths(qbt, download_id, expected_names, timeout_seconds=None):
+	"""
+	Wait until qBittorrent reports every expected file path.
+
+	qBittorrent acknowledges a rename before libtorrent applies it, and a rename
+	libtorrent refuses leaves the old path in place without any API error.
+	"""
+	if timeout_seconds is None:
+		timeout_seconds = ROOT_LEVEL_RENAME_TIMEOUT_SECONDS
+	deadline = time.time() + timeout_seconds
+	while True:
+		names = {item["name"] for item in qbt.get_files(download_id)}
+		missing = [name for name in expected_names if name not in names]
+		if not missing:
+			return True
+		if time.time() >= deadline:
+			for name in missing:
+				log(f"qBittorrent did not apply the re-point; still missing: {name}")
+			return False
+		time.sleep(1)
+
+
 def common_root(file_names):
 	split_names = [name.split("/") for name in file_names if name]
 	if not split_names:
@@ -1481,68 +1560,82 @@ def finalize_transfer(app_name, qbt, download_id, state):
 	# we would break seeding and leave Arr pointing at a relocated file.
 	repoint_complete = True
 
-	repoint_complete = pre_rename_files_with_imported_names(
-		qbt,
-		download_id,
-		file_names,
-		mappings,
-		old_root,
-		desired_root_rel,
-		torrent.get("save_path", ""),
-		library_root_qbt,
-	)
-
-	if repoint_complete and old_root and desired_root_rel and old_root != desired_root_rel:
-		if qbt.rename_folder(download_id, old_root, desired_root_rel):
-			file_names = [
-				replace_relative_root(name, old_root, desired_root_rel)
-				for name in file_names
-			]
-		else:
+	staged_copies = []
+	if not location_changed and not is_arr_root_path(source_folder_arr):
+		staged_copies = stage_imported_copies(mappings, download_id)
+		if staged_copies is None:
+			staged_copies = []
 			repoint_complete = False
 
-	if repoint_complete:
-		for mapping in mappings:
-			desired_rel = os.path.relpath(mapping["imported_path_qbt"], library_root_qbt).replace("\\", "/")
-			try:
-				current_rel = match_current_relative(file_names, desired_rel)
-			except ValueError as error:
-				current_rel = root_level_source_relative(
-					mapping,
-					file_names,
-					torrent.get("save_path", ""),
-				) if is_arr_root_path(source_folder_arr) else None
-				if current_rel is None:
-					log(f"Skipping file re-point: {error}")
-					repoint_complete = False
-					continue
-				log(
-					"Matched root-level torrent file from event source path: "
-					f"{current_rel} -> {desired_rel}"
-				)
-			if current_rel != desired_rel:
-				if is_arr_root_path(source_folder_arr) and "/" not in current_rel:
-					renamed = repoint_root_level_file(
-						qbt,
-						download_id,
-						current_rel,
-						desired_rel,
+	try:
+		if repoint_complete:
+			repoint_complete = pre_rename_files_with_imported_names(
+				qbt,
+				download_id,
+				file_names,
+				mappings,
+				old_root,
+				desired_root_rel,
+				torrent.get("save_path", ""),
+				library_root_qbt,
+			)
+
+		if repoint_complete and old_root and desired_root_rel and old_root != desired_root_rel:
+			if qbt.rename_folder(download_id, old_root, desired_root_rel):
+				file_names = [
+					replace_relative_root(name, old_root, desired_root_rel)
+					for name in file_names
+				]
+			else:
+				repoint_complete = False
+
+		if repoint_complete:
+			for mapping in mappings:
+				desired_rel = os.path.relpath(mapping["imported_path_qbt"], library_root_qbt).replace("\\", "/")
+				try:
+					current_rel = match_current_relative(file_names, desired_rel)
+				except ValueError as error:
+					current_rel = root_level_source_relative(
 						mapping,
+						file_names,
+						torrent.get("save_path", ""),
+					) if is_arr_root_path(source_folder_arr) else None
+					if current_rel is None:
+						log(f"Skipping file re-point: {error}")
+						repoint_complete = False
+						continue
+					log(
+						"Matched root-level torrent file from event source path: "
+						f"{current_rel} -> {desired_rel}"
 					)
-				else:
-					renamed = qbt.rename_file(download_id, current_rel, desired_rel)
-				if renamed:
-					if "/" not in current_rel and is_arr_root_path(source_folder_arr):
-						move_matching_sidecars(
-							source_folder_arr,
-							target_root_arr,
+				if current_rel != desired_rel:
+					if is_arr_root_path(source_folder_arr) and "/" not in current_rel:
+						renamed = repoint_root_level_file(
+							qbt,
+							download_id,
 							current_rel,
+							desired_rel,
+							mapping,
 						)
-					file_names[file_names.index(current_rel)] = desired_rel
-				else:
-					repoint_complete = False
-	else:
-		log("Skipping remaining folder/file re-point because a prior re-point step failed")
+					else:
+						renamed = qbt.rename_file(download_id, current_rel, desired_rel)
+					if renamed:
+						if "/" not in current_rel and is_arr_root_path(source_folder_arr):
+							move_matching_sidecars(
+								source_folder_arr,
+								target_root_arr,
+								current_rel,
+							)
+						file_names[file_names.index(current_rel)] = desired_rel
+					else:
+						repoint_complete = False
+			if repoint_complete:
+				repoint_complete = wait_for_torrent_paths(qbt, download_id, file_names)
+		else:
+			log("Skipping remaining folder/file re-point because a prior re-point step failed")
+	except BaseException:
+		settle_staged_copies(staged_copies)
+		raise
 
 	if repoint_complete and location_changed:
 		qbt.stop(download_id)
@@ -1560,6 +1653,7 @@ def finalize_transfer(app_name, qbt, download_id, state):
 			f"qBittorrent kept its original file paths (destination already populated by {app_name}); "
 			f"leaving the source folder in place to avoid breaking seeding or {app_name} tracking: {source_folder_arr}"
 		)
+		settle_staged_copies(staged_copies)
 		qbt.recheck(download_id)
 		torrent = qbt.wait_for_recheck(download_id)
 		if torrent.get("progress", 0) >= 0.9999:
@@ -1606,11 +1700,15 @@ def finalize_transfer(app_name, qbt, download_id, state):
 	qbt.recheck(download_id)
 	torrent = qbt.wait_for_recheck(download_id)
 	if torrent.get("progress", 0) < 0.9999:
+		for _, backup in staged_copies:
+			log(f"Keeping staged imported copy for review: {backup}")
 		fail(f"Recheck did not complete successfully for {download_id}; leaving source folder in place")
 	qbt.resume(download_id)
 
 	if not imported_videos_are_present(mappings):
+		settle_staged_copies(staged_copies)
 		fail(f"Imported files are not safely present for {download_id}; leaving source folder in place")
+	settle_staged_copies(staged_copies)
 
 	# Remove source folder(s)
 	remove_root_level_source_links(source_folder_arr, mappings)

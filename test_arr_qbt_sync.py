@@ -21,6 +21,88 @@ arr_qbt_sync = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(arr_qbt_sync)
 
 
+def tracking_qbt(save_path, names):
+	"""A qBittorrent mock whose file list follows the renames it accepts."""
+	files = list(names)
+	qbt = mock.Mock()
+	qbt.get_torrent.return_value = {"save_path": save_path, "state": "stalledUP", "progress": 1}
+	qbt.get_files.side_effect = lambda _download_id: [{"name": name} for name in files]
+
+	def rename_folder(_download_id, old_path, new_path):
+		files[:] = [arr_qbt_sync.replace_relative_root(name, old_path, new_path) for name in files]
+		return True
+
+	def rename_file(_download_id, old_path, new_path):
+		files[files.index(old_path)] = new_path
+		return True
+
+	qbt.rename_folder.side_effect = rename_folder
+	qbt.rename_file.side_effect = rename_file
+	qbt.wait_for_recheck.return_value = {"progress": 1}
+	return qbt
+
+
+class FilesystemQbt:
+	"""
+	A qBittorrent stand-in that renames files on disk like libtorrent does.
+
+	A rename onto an existing file is refused while the API still reports
+	success, which is what qBittorrent does when Arr copied the file there.
+	"""
+
+	def __init__(self, root, file_names, save_path="/qbt/TV Shows"):
+		self.root = Path(root)
+		self.file_names = list(file_names)
+		self.save_path = save_path
+		self.rename_folder_calls = 0
+		self.recheck_calls = 0
+		self.resume_calls = 0
+
+	def login(self):
+		return None
+
+	def get_files(self, _download_id):
+		return [{"name": name} for name in self.file_names]
+
+	def get_torrent(self, _download_id):
+		return {"save_path": self.save_path, "state": "stalledUP", "progress": 1}
+
+	def _move(self, old_name, new_name):
+		old = self.root / old_name
+		new = self.root / new_name
+		if new.exists():
+			return old_name
+		new.parent.mkdir(parents=True, exist_ok=True)
+		old.rename(new)
+		return new_name
+
+	def rename_file(self, _download_id, old_path, new_path):
+		index = self.file_names.index(old_path)
+		self.file_names[index] = self._move(old_path, new_path)
+		return True
+
+	def rename_folder(self, _download_id, old_path, new_path):
+		self.rename_folder_calls += 1
+		self.file_names = [
+			self._move(name, arr_qbt_sync.replace_relative_root(name, old_path, new_path))
+			for name in self.file_names
+		]
+		return True
+
+	def stop(self, _download_id):
+		return None
+
+	def recheck(self, _download_id):
+		self.recheck_calls += 1
+
+	def wait_for_recheck(self, _download_id):
+		missing = [name for name in self.file_names if not (self.root / name).is_file()]
+		return {"progress": 0 if missing else 1}
+
+	def resume(self, _download_id):
+		self.resume_calls += 1
+
+
 class PathMappingTests(unittest.TestCase):
 	def test_longest_mapping_is_used(self):
 		self.assertEqual(
@@ -900,15 +982,10 @@ class FinalizeRepointTests(unittest.TestCase):
 				)
 			],
 		}
-		qbt = mock.Mock()
-		qbt.get_torrent.return_value = {"save_path": "/media6/TV Shows", "state": "stalledUP", "progress": 1}
-		qbt.get_files.return_value = [
-			{"name": f"{old_root}/{source_name}"},
-			{"name": f"{old_root}/{source_name}.nfo"},
-		]
-		qbt.rename_file.return_value = True
-		qbt.rename_folder.return_value = True
-		qbt.wait_for_recheck.return_value = {"progress": 1}
+		qbt = tracking_qbt(
+			"/media6/TV Shows",
+			[f"{old_root}/{source_name}", f"{old_root}/{source_name}.nfo"],
+		)
 
 		with mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=True), \
 			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
@@ -967,14 +1044,10 @@ class FinalizeRepointTests(unittest.TestCase):
 		clear_state.assert_not_called()
 
 	def test_successful_finalize_triggers_jellyfin_scan_after_clearing_state(self):
-		qbt = mock.Mock()
-		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
-		qbt.get_files.return_value = [
-			{"name": "Movie.RELEASE/Movie.RELEASE.mkv"},
-			{"name": "Movie.RELEASE/poster.jpg"},
-		]
-		qbt.rename_folder.return_value = True
-		qbt.wait_for_recheck.return_value = {"progress": 1}
+		qbt = tracking_qbt(
+			"/media6/Movies",
+			["Movie.RELEASE/Movie.RELEASE.mkv", "Movie.RELEASE/poster.jpg"],
+		)
 
 		with mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=True), \
 			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
@@ -1000,13 +1073,12 @@ class FinalizeRepointTests(unittest.TestCase):
 				)
 			],
 		}
-		qbt = mock.Mock()
-		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
-		qbt.get_files.return_value = [{"name": "movie.mkv"}]
-		qbt.rename_file.return_value = True
-		qbt.wait_for_recheck.return_value = {"progress": 1}
+		qbt = tracking_qbt("/media6/Movies", ["movie.mkv"])
 
-		with mock.patch.object(arr_qbt_sync, "repoint_root_level_file", return_value=True) as repoint_root_level, \
+		def repoint(qbt, download_id, current_rel, desired_rel, _mapping):
+			return qbt.rename_file(download_id, current_rel, desired_rel)
+
+		with mock.patch.object(arr_qbt_sync, "repoint_root_level_file", side_effect=repoint) as repoint_root_level, \
 			mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars, \
 			mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=True), \
 			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
@@ -1060,7 +1132,8 @@ class FinalizeRepointTests(unittest.TestCase):
 				"state": "stalledUP",
 				"progress": 1,
 			}
-			qbt.get_files.return_value = [{"name": source_name}]
+			torrent_files = [source_name]
+			qbt.get_files.side_effect = lambda _download_id: [{"name": name} for name in torrent_files]
 
 			def rename_file(_download_id, current_rel, desired_rel):
 				self.assertEqual(current_rel, source_name)
@@ -1069,6 +1142,7 @@ class FinalizeRepointTests(unittest.TestCase):
 					"The Walking Dead - Dead City/Season 3/" + imported_name,
 				)
 				source.rename(imported)
+				torrent_files[torrent_files.index(current_rel)] = desired_rel
 				return True
 
 			qbt.rename_file.side_effect = rename_file
@@ -1120,73 +1194,7 @@ class FinalizeRepointTests(unittest.TestCase):
 
 			old_root = source.name
 
-			class FilesystemQbt:
-				def __init__(self):
-					self.file_names = [
-						f"{old_root}/{name}"
-						for name in episode_names + extra_names
-					]
-					self.rename_folder_calls = 0
-					self.recheck_calls = 0
-					self.resume_calls = 0
-
-				def login(self):
-					return None
-
-				def get_files(self, _download_id):
-					return [{"name": name} for name in self.file_names]
-
-				def get_torrent(self, _download_id):
-					return {
-						"save_path": "/qbt/TV Shows",
-						"state": "stalledUP",
-						"progress": 1,
-					}
-
-				def rename_file(self, _download_id, old_path, new_path):
-					old = root / old_path
-					new = root / new_path
-					new.parent.mkdir(parents=True, exist_ok=True)
-					old.rename(new)
-					self.file_names[self.file_names.index(old_path)] = new_path
-					return True
-
-				def rename_folder(self, _download_id, old_path, new_path):
-					self.rename_folder_calls += 1
-					old = root / old_path
-					new = root / new_path
-					for item in sorted(old.rglob("*")):
-						if not item.is_file():
-							continue
-						destination = new / item.relative_to(old)
-						destination.parent.mkdir(parents=True, exist_ok=True)
-						if destination.exists():
-							self.assert_same_content(item, destination)
-							item.unlink()
-						else:
-							item.rename(destination)
-					shutil.rmtree(old)
-					self.file_names = [
-						arr_qbt_sync.replace_relative_root(name, old_path, new_path)
-						for name in self.file_names
-					]
-					return True
-
-				@staticmethod
-				def assert_same_content(left, right):
-					if left.read_bytes() != right.read_bytes():
-						raise AssertionError(f"qBittorrent destination differs: {right}")
-
-				def recheck(self, _download_id):
-					self.recheck_calls += 1
-
-				def wait_for_recheck(self, _download_id):
-					return {"progress": 1}
-
-				def resume(self, _download_id):
-					self.resume_calls += 1
-
-			qbt = FilesystemQbt()
+			qbt = FilesystemQbt(root, [f"{old_root}/{name}" for name in episode_names + extra_names])
 			state_root = Path(temp_dir) / "state"
 
 			def state_dir(app_name):
@@ -1237,15 +1245,98 @@ class FinalizeRepointTests(unittest.TestCase):
 			)
 			trigger_scan.assert_called_once_with(str(root / "Moon Knight"))
 
-	def test_cleanup_warning_does_not_preserve_state_when_source_is_gone(self):
-		qbt = mock.Mock()
-		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
-		qbt.get_files.return_value = [
-			{"name": "Movie.RELEASE/Movie.RELEASE.mkv"},
-			{"name": "Movie.RELEASE/poster.jpg"},
+	def _same_drive_copy_import(self, temp_dir, qbt_class=FilesystemQbt):
+		root = Path(temp_dir) / "TV Shows"
+		old_root = "Stan.Lees.Lucky.Man.S01.FRENCH.1080p.AMZN.WEBRip.x264-FRATERNiTY"
+		source = root / old_root
+		target = root / "Stan Lee's Lucky Man" / "Season 1"
+		source.mkdir(parents=True)
+		target.mkdir(parents=True)
+		names = [
+			f"Stan.Lees.Lucky.Man.S01E{episode:02d}.FRENCH.1080p.AMZN.WEBRip.x264-FRATERNiTY.mkv"
+			for episode in range(1, 4)
 		]
-		qbt.rename_folder.return_value = True
-		qbt.wait_for_recheck.return_value = {"progress": 1}
+		mappings = []
+		for index, name in enumerate(names, start=1):
+			(source / name).write_bytes(f"lucky-man-{index}".encode())
+			# Sonarr with hardlinks disabled copies the file on the same drive.
+			shutil.copy2(source / name, target / name)
+			mappings.append(arr_qbt_sync.build_mapping(str(source / name), str(target / name)))
+		(source / "folder.jpg").write_bytes(b"artwork")
+		state = {
+			"source_folder_arr": str(source),
+			"source_folder_qbt": arr_qbt_sync.arr_to_qbt(str(source)),
+			"target_root_arr": str(target),
+			"target_root_qbt": arr_qbt_sync.arr_to_qbt(str(target)),
+			"library_root_qbt": "/qbt/TV Shows",
+			"library_item_root_arr": str(target.parent),
+			"mappings": mappings,
+		}
+		qbt = qbt_class(root, [f"{old_root}/{name}" for name in names])
+		return root, source, target, names, state, qbt
+
+	def test_same_drive_copied_season_pack_is_repointed_and_release_folder_removed(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir) / "TV Shows"
+			with mock.patch.dict(arr_qbt_sync.ARR_TO_QBT_PATHS, {str(root): "/qbt/TV Shows"}, clear=True):
+				_, source, target, names, state, qbt = self._same_drive_copy_import(temp_dir)
+				with mock.patch.object(arr_qbt_sync, "clear_state") as clear_state, \
+					mock.patch.object(arr_qbt_sync, "trigger_jellyfin_scan"):
+					arr_qbt_sync.finalize_transfer("sonarr", qbt, "hash", state)
+
+			self.assertFalse(source.exists())
+			self.assertEqual(
+				qbt.file_names,
+				[f"Stan Lee's Lucky Man/Season 1/{name}" for name in names],
+			)
+			for index, name in enumerate(names, start=1):
+				self.assertEqual((target / name).read_bytes(), f"lucky-man-{index}".encode())
+			self.assertTrue((target / "folder.jpg").is_file())
+			self.assertEqual(list(target.glob(".*.arr-qbt-sync-*.bak")), [])
+			clear_state.assert_called_once_with("sonarr", "hash")
+
+	def test_ignored_rename_restores_staged_copies_and_keeps_release_folder(self):
+		class IgnoringQbt(FilesystemQbt):
+			def _move(self, old_name, new_name):
+				return old_name
+
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir) / "TV Shows"
+			with mock.patch.dict(arr_qbt_sync.ARR_TO_QBT_PATHS, {str(root): "/qbt/TV Shows"}, clear=True):
+				_, source, target, names, state, qbt = self._same_drive_copy_import(temp_dir, IgnoringQbt)
+				with mock.patch.object(arr_qbt_sync, "ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", 0), \
+					mock.patch.object(arr_qbt_sync, "clear_state") as clear_state, \
+					mock.patch.object(arr_qbt_sync, "trigger_jellyfin_scan") as trigger_scan:
+					arr_qbt_sync.finalize_transfer("sonarr", qbt, "hash", state)
+
+			for name in names:
+				self.assertTrue((source / name).is_file())
+				self.assertTrue((target / name).is_file())
+			self.assertTrue((source / "folder.jpg").is_file())
+			self.assertEqual(list(target.glob(".*.arr-qbt-sync-*.bak")), [])
+			clear_state.assert_not_called()
+			trigger_scan.assert_not_called()
+
+	def test_staging_refuses_imported_copy_of_different_size(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			root = Path(temp_dir)
+			source = root / "release" / "episode.mkv"
+			imported = root / "Show" / "Season 1" / "episode.mkv"
+			source.parent.mkdir(parents=True)
+			imported.parent.mkdir(parents=True)
+			source.write_bytes(b"torrent-video")
+			imported.write_bytes(b"other")
+			mappings = [{"source_path_arr": str(source), "imported_path_arr": str(imported)}]
+
+			self.assertIsNone(arr_qbt_sync.stage_imported_copies(mappings, "hash"))
+			self.assertEqual(imported.read_bytes(), b"other")
+			self.assertEqual(list(imported.parent.glob(".*.bak")), [])
+
+	def test_cleanup_warning_does_not_preserve_state_when_source_is_gone(self):
+		qbt = tracking_qbt(
+			"/media6/Movies",
+			["Movie.RELEASE/Movie.RELEASE.mkv", "Movie.RELEASE/poster.jpg"],
+		)
 
 		with mock.patch.object(arr_qbt_sync, "move_remaining_source_items", return_value=False), \
 			mock.patch.object(arr_qbt_sync, "remove_source_folder", return_value=True), \
@@ -1270,13 +1361,10 @@ class FinalizeRepointTests(unittest.TestCase):
 				"/movies1/Movie (2026)/Movie.RELEASE.mkv",
 			)
 		]
-		qbt = mock.Mock()
-		qbt.get_torrent.return_value = {"save_path": "/media6/Movies", "state": "stalledUP", "progress": 1}
-		qbt.get_files.return_value = [
-			{"name": "Movie.RELEASE/Movie.RELEASE.mkv"},
-			{"name": "Movie.RELEASE/poster.jpg"},
-		]
-		qbt.rename_folder.return_value = True
+		qbt = tracking_qbt(
+			"/media6/Movies",
+			["Movie.RELEASE/Movie.RELEASE.mkv", "Movie.RELEASE/poster.jpg"],
+		)
 		qbt.wait_for_location_settle.return_value = {"save_path": "/Media/Movies", "state": "stoppedUP"}
 		qbt.wait_for_recheck.return_value = {"progress": 1}
 
