@@ -47,40 +47,14 @@ same torrent from its new location.
 1. Edit `config.json` so the Arr paths match the paths seen by qBittorrent.
 2. Mount this directory in both Arr containers, for example at `/scripts`.
 3. Add `/scripts/arr_qbt_sync.py` as a Custom Script notification for download
-   and upgrade events. In Radarr, also tick On Grab if you leave Completed
-   Download Handling off (see below).
+   and upgrade events.
 4. Set `ARR_QBT_HOST`, `ARR_QBT_PORT`, `ARR_QBT_USERNAME`, and
    `ARR_QBT_PASSWORD` in the Arr containers.
 5. To make Jellyfin scan after each completed sync, set
    `ARR_QBT_JELLYFIN_URL` and `ARR_QBT_JELLYFIN_API_KEY`.
 
-The import part needs Completed Download Handling enabled: Arr imports the file
-into its own folder, then calls this script.
-
-## Radarr without imports
-
-You can leave Completed Download Handling off in Radarr and let qBittorrent
-download straight into the movie library. Movies then stay exactly where
-qBittorrent put them, with no `Movie (Year)` folder.
-
-The catch is that Radarr still shows those movies as missing, so it may download
-another release later. With On Grab ticked, the script checks each new download.
-If the movie already has a finished one and Radarr picked the new release by
-itself, the script cancels the new download and stops monitoring the movie. The
-existing files are never moved. Releases you pick by hand are never cancelled.
-
-## Moving movies into Radarr's folders
-
-If you want Radarr to count those downloads, this moves each one into its movie
-folder, rechecks it and asks Radarr to rescan. It only runs by hand, inside the
-Radarr container:
-
-```
-ARR_QBT_RECOVER_MISSING_RADARR=1 python3 /scripts/arr_qbt_sync.py
-```
-
-When a movie has several finished downloads, the newest one is used and the
-others are left alone. Add `ARR_QBT_DELETE_SUPERSEDED=1` to delete them, with
-their files, once the kept copy passes its recheck.
+Keep Completed Download Handling enabled in both Radarr and Sonarr. It does the
+import, and the import is what starts this script. With it off, the script never
+runs.
 
 To use another config file, set `ARR_QBT_SYNC_CONFIG`.

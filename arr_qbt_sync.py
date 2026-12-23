@@ -8,8 +8,6 @@ import posixpath
 import re
 import shutil
 import sqlite3
-import subprocess
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -24,9 +22,6 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 RECHECK_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_RECHECK_TIMEOUT_SECONDS", "1800"))
 LOCATION_SETTLE_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_LOCATION_SETTLE_TIMEOUT_SECONDS", "300"))
 ROOT_LEVEL_RENAME_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", "120"))
-
-RELEASE_SOURCE_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_RELEASE_SOURCE_TIMEOUT_SECONDS", "60"))
-AUTOMATIC_RELEASE_SOURCES = {"rss", "search", "releasepush"}
 
 _logger = logging.getLogger("arr_qbt_sync")
 _logger.setLevel(logging.DEBUG)
@@ -1235,333 +1230,88 @@ def qbt_video_files(files):
 	return [item for item in files if is_video_file(item.get("name", ""))]
 
 
-def is_split_movie(video_files):
-	"""True when the videos are numbered parts of one movie (part 1, CD2, ...)."""
-	stems = {
-		re.sub(r"(?i)[ ._\-]*(?:part|cd|dis[ck]|pt)[ ._\-]*\d+$", "", Path(item["name"]).stem)
-		for item in video_files
-	}
-	return len(video_files) > 1 and len(stems) == 1 and all(
-		Path(item["name"]).stem not in stems for item in video_files
-	)
-
-
-def torrent_arr_path(torrent, name):
-	"""Arr-side path of a file or folder inside a torrent."""
-	return Path(qbt_to_arr(torrent.get("save_path", "").rstrip("/"))) / name.lstrip("/")
-
-
-def torrent_videos_on_disk(torrent, video_files):
-	try:
-		return bool(video_files) and all(
-			torrent_arr_path(torrent, item["name"]).is_file() for item in video_files
-		)
-	except ValueError:
-		return False
-
-
-def move_release_folder_leftovers(torrent, old_root, movie_path):
-	"""Carry subtitles and artwork qBittorrent does not know about, then drop the folder."""
-	source = torrent_arr_path(torrent, old_root)
-	if (
-		is_arr_root_path(source)
-		or not source.is_dir()
-		or path_is_within(movie_path, source)
-		or path_is_within(source, movie_path)
-	):
-		return
-	if move_remaining_source_items(source, movie_path) and remove_source_folder(source, []):
-		remove_empty_parents(source, qbt_to_arr(torrent["save_path"].rstrip("/")))
-
-
-def recover_radarr_torrent(qbt, torrent, movie):
-	"""Move one completed torrent into its movie folder. Return True once verified."""
-	download_id = torrent["hash"].lower()
-	name = torrent.get("name", download_id)
-	if torrent.get("progress", 0) < 0.9999:
-		log(f"Radarr recovery skipped incomplete torrent: {name}")
-		return False
-
-	files = qbt.get_files(download_id)
-	file_names = [item.get("name", "") for item in files]
-	video_files = qbt_video_files(files)
-	split_movie = is_split_movie(video_files)
-	if len(video_files) != 1 and not split_movie:
-		log(
-			"Radarr recovery skipped torrent with unexpected video count "
-			f"({len(video_files)}): {name}"
-		)
-		return False
-	if not torrent_videos_on_disk(torrent, video_files):
-		log(f"Radarr recovery skipped torrent whose video is gone from disk: {name}")
-		return False
-
-	try:
-		library_root_qbt = qbt_library_root_for_arr_path(movie["path_arr"])
-		target_root_qbt = arr_to_qbt(movie["path_arr"])
-	except ValueError as error:
-		log(f"Radarr recovery skipped {movie['title']}: {error}")
-		return False
-
-	desired_root_rel = os.path.relpath(target_root_qbt, library_root_qbt).replace("\\", "/")
-	current_rel = video_files[0].get("name", "").lstrip("/")
-	desired_rel = desired_root_rel.rstrip("/") + "/" + os.path.basename(current_rel)
-	old_root = common_root(file_names)
-	location_changed = torrent.get("save_path") != library_root_qbt
-	if split_movie and not old_root:
-		log(f"Radarr recovery skipped split movie without a release folder: {name}")
-		return False
-
-	repointed = True
-	expected_names = file_names
-	folder_moved = False
-	root_level_video = None
-	if old_root and old_root != desired_root_rel and current_rel.startswith(old_root + "/"):
-		repointed = qbt.rename_folder(download_id, old_root, desired_root_rel)
-		folder_moved = repointed
-		expected_names = [
-			replace_relative_root(item, old_root, desired_root_rel) for item in file_names
-		]
-	elif current_rel != desired_rel and not split_movie:
-		repointed = qbt.rename_file(download_id, current_rel, desired_rel)
-		if "/" not in current_rel:
-			root_level_video = current_rel
-		expected_names = [desired_rel if item == current_rel else item for item in file_names]
-
-	if not repointed or not wait_for_torrent_paths(qbt, download_id, expected_names):
-		log(f"Radarr recovery left torrent unchanged after qBittorrent rejected re-point: {name}")
-		return False
-
-	if root_level_video:
-		try:
-			source_sidecar_root_arr = qbt_to_arr(torrent.get("save_path", ""))
-		except ValueError as error:
-			log(f"Radarr recovery sidecar move skipped: {error}")
-		else:
-			move_matching_sidecars(source_sidecar_root_arr, movie["path_arr"], root_level_video)
-
-	if location_changed:
-		qbt.stop(download_id)
-		qbt.set_location(download_id, library_root_qbt)
-		torrent_after_move = qbt.wait_for_location_settle(download_id, library_root_qbt)
-		if torrent_after_move.get("save_path") != library_root_qbt:
-			log(f"Radarr recovery location change did not settle for {name}")
-			return False
-
-	qbt.recheck(download_id)
-	torrent_after = qbt.wait_for_recheck(download_id)
-	if torrent_after.get("progress", 0) < 0.9999:
-		log(f"Radarr recovery recheck incomplete for {name}")
-		return False
-	qbt.resume(download_id)
-	if folder_moved:
-		move_release_folder_leftovers(torrent, old_root, movie["path_arr"])
-	log(
-		"Radarr recovery re-pointed completed download: "
-		f"{movie['title']} ({movie['year']}) -> {desired_rel}"
-	)
-	return True
-
-
-def torrent_file_paths(torrent, files):
-	save_path = torrent.get("save_path", "").rstrip("/")
-	return {f"{save_path}/{item['name'].lstrip('/')}" for item in files if item.get("name")}
-
-
-def remove_duplicate_torrent(qbt, torrent, kept_paths):
-	"""
-	Delete a redundant torrent, its files and the artwork written next to them.
-
-	kept_paths are the qBittorrent-side files of the copy that stays. When both
-	torrents share a file, only the torrent entry is removed.
-	"""
-	files = qbt.get_files(torrent["hash"])
-	shared = torrent_file_paths(torrent, files) & set(kept_paths)
-	delete_files = bool(files) and not shared
-	qbt.delete_torrent(torrent["hash"], delete_files=delete_files)
-	log(f"Removed duplicate download: {torrent.get('name', torrent['hash'])}")
-	if not delete_files:
-		return
-
-	kept_names = {Path(path).name for path in kept_paths}
-	for item in qbt_video_files(files):
-		try:
-			video = torrent_arr_path(torrent, item["name"])
-		except ValueError as error:
-			log(f"Duplicate sidecar cleanup skipped: {error}")
-			continue
-		deadline = time.time() + ROOT_LEVEL_RENAME_TIMEOUT_SECONDS
-		while video.exists() and time.time() < deadline:
-			time.sleep(1)
-		if video.exists():
-			log(f"Duplicate video is still on disk after removal: {video}")
-			continue
-		if not video.parent.is_dir():
-			continue
-		if not is_arr_root_path(video.parent):
-			if not any(path_is_within(qbt_to_arr(path), video.parent) for path in kept_paths):
-				remove_source_folder(video.parent, [])
-			continue
-		for child in sorted(video.parent.iterdir()):
-			if (
-				child.is_file()
-				and is_sidecar_file(child.name)
-				and sidecar_matches_video(child.name, video.name)
-				and not any(sidecar_matches_video(child.name, name) for name in kept_names)
-			):
-				child.unlink()
-				log(f"Removed sidecar of duplicate download: {child}")
-
-
-def recover_missing_radarr_downloads(
-	qbt,
-	db_path=Path("/config/radarr.db"),
-	movie_id=None,
-	delete_superseded=False,
-	on_recovered=None,
-):
-	"""
-	Register completed downloads Radarr never imported.
-
-	Only the newest usable download of a movie goes into its folder. Older ones
-	are duplicates: they stay untouched unless delete_superseded is set.
-	"""
-	torrents = {
-		torrent.get("hash", "").lower(): torrent for torrent in qbt.get_torrents()
-	}
-	candidates = {}
-	for download_id, movie in missing_radarr_movies_by_download_id(db_path).items():
-		if download_id in torrents and movie_id in (None, movie["id"]):
-			candidates.setdefault(movie["id"], []).append((torrents[download_id], movie))
+def recover_missing_radarr_downloads(qbt, db_path=Path("/config/radarr.db")):
+	movies_by_download_id = missing_radarr_movies_by_download_id(db_path)
+	if not movies_by_download_id:
+		return []
 
 	recovered_movie_ids = []
-	for current_movie_id, downloads in candidates.items():
-		kept = None
-		for torrent, movie in downloads:
-			if kept is None:
-				if recover_radarr_torrent(qbt, torrent, movie):
-					kept = torrent
-					recovered_movie_ids.append(current_movie_id)
-					if on_recovered:
-						on_recovered([current_movie_id])
-				continue
-			if torrent.get("progress", 0) < 0.9999 or not delete_superseded:
-				log(f"Radarr recovery left another download of {movie['title']} alone: {torrent.get('name')}")
-				continue
-			kept_now = qbt.get_torrent(kept["hash"])
-			remove_duplicate_torrent(
-				qbt,
-				torrent,
-				torrent_file_paths(kept_now, qbt.get_files(kept["hash"])),
-			)
-	return recovered_movie_ids
-
-
-def radarr_db_row(query, params, db_path=Path("/config/radarr.db")):
-	try:
-		connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-		try:
-			return connection.execute(query, params).fetchone()
-		finally:
-			connection.close()
-	except sqlite3.Error as error:
-		log(f"Unable to read Radarr database: {error}")
-		return None
-
-
-def radarr_release_source(download_id, db_path=Path("/config/radarr.db"), timeout_seconds=None):
-	"""Return how Radarr picked a release. Radarr may write history after the hook starts."""
-	if timeout_seconds is None:
-		timeout_seconds = RELEASE_SOURCE_TIMEOUT_SECONDS
-	deadline = time.time() + timeout_seconds
-	while True:
-		row = radarr_db_row(
-			"select Data from History where EventType = 1 and lower(DownloadId) = ? order by Date desc limit 1",
-			(download_id,),
-			db_path,
-		)
-		if row:
-			data = {key.lower(): value for key, value in json.loads(row[0] or "{}").items()}
-			return str(data.get("releasesource", "")).lower()
-		if time.time() >= deadline:
-			return ""
-		time.sleep(2)
-
-
-def guard_radarr_grab(qbt, movie_id, download_id, db_path=Path("/config/radarr.db")):
-	"""
-	Cancel an automatic grab of a movie that is already downloaded.
-
-	Downloads stay where qBittorrent put them, so Radarr never counts them as
-	imported and sees the movie as missing. The next matching release would land
-	beside the first one. The existing copy is never moved, renamed or deleted.
-	"""
-	torrents = {
-		torrent.get("hash", "").lower(): torrent for torrent in qbt.get_torrents()
-	}
-	if download_id not in torrents:
-		return False
-	existing = None
-	for other_id, movie in missing_radarr_movies_by_download_id(db_path).items():
-		torrent = torrents.get(other_id)
-		if movie["id"] != movie_id or other_id == download_id or not torrent:
+	for torrent in qbt.get_torrents():
+		download_id = torrent.get("hash", "").lower()
+		movie = movies_by_download_id.get(download_id)
+		if not movie:
 			continue
 		if torrent.get("progress", 0) < 0.9999:
+			log(f"Radarr recovery skipped incomplete torrent: {torrent.get('name', download_id)}")
 			continue
-		files = qbt.get_files(other_id)
-		if torrent_videos_on_disk(torrent, qbt_video_files(files)):
-			existing = (torrent, files)
-			break
-	if existing is None:
-		return False
 
-	source = radarr_release_source(download_id, db_path)
-	if source not in AUTOMATIC_RELEASE_SOURCES:
-		log(f"Grab kept; release was not picked automatically (source: {source or 'unknown'})")
-		return False
+		files = qbt.get_files(download_id)
+		video_files = qbt_video_files(files)
+		if len(video_files) != 1:
+			log(
+				"Radarr recovery skipped torrent with unexpected video count "
+				f"({len(video_files)}): {torrent.get('name', download_id)}"
+			)
+			continue
 
-	torrent, files = existing
-	log(f"Radarr grabbed a movie that is already downloaded: {torrent.get('name')}")
-	remove_duplicate_torrent(qbt, torrents[download_id], torrent_file_paths(torrent, files))
-	unmonitor_radarr_movie(movie_id)
-	return True
+		try:
+			library_root_qbt = qbt_library_root_for_arr_path(movie["path_arr"])
+			target_root_qbt = arr_to_qbt(movie["path_arr"])
+		except ValueError as error:
+			log(f"Radarr recovery skipped {movie['title']}: {error}")
+			continue
 
+		desired_root_rel = os.path.relpath(target_root_qbt, library_root_qbt).replace("\\", "/")
+		current_rel = video_files[0].get("name", "").lstrip("/")
+		desired_rel = desired_root_rel.rstrip("/") + "/" + os.path.basename(current_rel)
+		old_root = common_root([item.get("name", "") for item in files])
+		location_changed = torrent.get("save_path") != library_root_qbt
 
-def unmonitor_radarr_movie(movie_id, config=None):
-	"""Stop Radarr from looking for a movie that is already downloaded."""
-	config = config or radarr_api_config()
-	if not config:
-		log("Radarr unmonitor skipped; API config is unavailable")
-		return False
-	request = urllib.request.Request(
-		config["url"] + "/api/v3/movie/editor",
-		data=json.dumps({"movieIds": [movie_id], "monitored": False}).encode(),
-		headers={"Content-Type": "application/json", "X-Api-Key": config["api_key"]},
-		method="PUT",
-	)
-	try:
-		with urllib.request.urlopen(request, timeout=30):
-			pass
-	except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
-		log(f"Radarr unmonitor request failed for movie {movie_id}: {error}")
-		return False
-	log(f"Radarr stopped monitoring movie {movie_id}; it is already downloaded")
-	return True
+		repointed = True
+		if old_root and old_root != desired_root_rel and current_rel.startswith(old_root + "/"):
+			repointed = qbt.rename_folder(download_id, old_root, desired_root_rel)
+		elif current_rel != desired_rel:
+			repointed = qbt.rename_file(download_id, current_rel, desired_rel)
+			if repointed and "/" not in current_rel:
+				try:
+					source_sidecar_root_arr = qbt_to_arr(torrent.get("save_path", ""))
+				except ValueError as error:
+					log(f"Radarr recovery sidecar move skipped: {error}")
+				else:
+					move_matching_sidecars(
+						source_sidecar_root_arr,
+						movie["path_arr"],
+						current_rel,
+					)
 
+		if not repointed:
+			log(f"Radarr recovery left torrent unchanged after qBittorrent rejected re-point: {torrent.get('name', download_id)}")
+			continue
 
-def run_in_background():
-	"""
-	Re-run this hook detached. Radarr waits for its scripts, and it may only
-	write the grab to its history once they have returned.
-	"""
-	subprocess.Popen(
-		[sys.executable, str(Path(__file__).resolve())],
-		env={**os.environ, "ARR_QBT_BACKGROUND": "1"},
-		stdin=subprocess.DEVNULL,
-		stdout=subprocess.DEVNULL,
-		stderr=subprocess.DEVNULL,
-		start_new_session=True,
-	)
+		if location_changed:
+			qbt.stop(download_id)
+			qbt.set_location(download_id, library_root_qbt)
+			torrent_after_move = qbt.wait_for_location_settle(download_id, library_root_qbt)
+			if torrent_after_move.get("save_path") != library_root_qbt:
+				log(
+					"Radarr recovery location change did not settle for "
+					f"{torrent.get('name', download_id)}"
+				)
+				continue
+
+		qbt.recheck(download_id)
+		torrent_after = qbt.wait_for_recheck(download_id)
+		if torrent_after.get("progress", 0) < 0.9999:
+			log(f"Radarr recovery recheck incomplete for {torrent.get('name', download_id)}")
+			continue
+		qbt.resume(download_id)
+		recovered_movie_ids.append(movie["id"])
+		log(
+			"Radarr recovery re-pointed completed download: "
+			f"{movie['title']} ({movie['year']}) -> {desired_rel}"
+		)
+
+	return recovered_movie_ids
 
 
 def radarr_api_config(config_path=Path("/config/config.xml")):
@@ -2003,33 +1753,12 @@ def main():
 	if os.getenv("ARR_QBT_RECOVER_MISSING_RADARR", "").lower() in ("1", "true", "yes"):
 		qbt = QBittorrentClient()
 		qbt.login()
-		recover_missing_radarr_downloads(
-			qbt,
-			delete_superseded=os.getenv("ARR_QBT_DELETE_SUPERSEDED", "").lower() in ("1", "true", "yes"),
-			on_recovered=trigger_radarr_rescan,
-		)
+		trigger_radarr_rescan(recover_missing_radarr_downloads(qbt))
 		return
 
 	app_name = detect_app()
 	if not app_name:
 		fail("Could not detect Sonarr or Radarr environment")
-
-	event_type = os.getenv(f"{app_name}_eventtype", "")
-	if app_name == "radarr" and event_type == "Grab":
-		if os.getenv("radarr_download_client_type", "qbittorrent").lower() != "qbittorrent":
-			return
-		if not os.getenv("ARR_QBT_BACKGROUND"):
-			run_in_background()
-			return
-		movie_id = os.getenv("radarr_movie_id", "")
-		download_id = os.getenv("radarr_download_id", "").strip().lower()
-		if not movie_id.isdigit() or not download_id:
-			log("Ignoring Grab without a movie or download id")
-			return
-		qbt = QBittorrentClient()
-		qbt.login()
-		guard_radarr_grab(qbt, int(movie_id), download_id)
-		return
 
 	event = collect_event(app_name)
 
