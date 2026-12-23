@@ -985,9 +985,6 @@ class FakeQbt:
 			(self.root / name).unlink(missing_ok=True)
 		self.torrents.pop(download_id)
 
-	def set_category(self, download_id, category, _save_path):
-		self.torrents[download_id]["category"] = category
-
 	def recheck(self, _download_id):
 		pass
 
@@ -1013,20 +1010,18 @@ class MissedImportTests(unittest.TestCase):
 		connection.executescript(
 			"""
 			create table MovieMetadata (Id integer primary key, Title text, Year integer);
-			create table QualityProfiles (Id integer primary key, UpgradeAllowed integer);
 			create table Movies (
 				Id integer primary key, Path text, MovieFileId integer,
-				MovieMetadataId integer, QualityProfileId integer
+				MovieMetadataId integer
 			);
 			create table History (
 				Id integer primary key, Date text, Data text, EventType integer,
 				DownloadId text, MovieId integer
 			);
 			insert into MovieMetadata values (1, 'Film', 2026);
-			insert into QualityProfiles values (1, 0);
 			"""
 		)
-		connection.execute("insert into Movies values (7, ?, 0, 1, 1)", (str(self.movie_dir),))
+		connection.execute("insert into Movies values (7, ?, 0, 1)", (str(self.movie_dir),))
 		connection.commit()
 		connection.close()
 		paths = mock.patch.dict(
@@ -1037,6 +1032,9 @@ class MissedImportTests(unittest.TestCase):
 		rescan = mock.patch.object(arr_qbt_sync, "trigger_radarr_rescan")
 		self.rescan = rescan.start()
 		self.addCleanup(rescan.stop)
+		unmonitor = mock.patch.object(arr_qbt_sync, "unmonitor_radarr_movie")
+		self.unmonitor = unmonitor.start()
+		self.addCleanup(unmonitor.stop)
 		self.qbt = FakeQbt(self.root)
 
 	def sql(self, statement, params=()):
@@ -1078,7 +1076,6 @@ class MissedImportTests(unittest.TestCase):
 		]))
 		self.assertFalse((self.root / self.NEW).exists())
 		self.assertEqual(self.qbt.deleted, [])
-		self.assertEqual(self.qbt.torrents["new"]["category"], arr_qbt_sync.RECOVERED_CATEGORY)
 
 	def test_recovery_deletes_older_copy_and_its_sidecars_on_request(self):
 		self.two_downloads()
@@ -1127,14 +1124,23 @@ class MissedImportTests(unittest.TestCase):
 		self.assertEqual(self.qbt.deleted, [("new", False)])
 		self.assertEqual(self.tree(), [f"{self.OLD}.mkv"])
 
-	def test_automatic_second_grab_is_cancelled_and_first_copy_registered(self):
+	def test_automatic_second_grab_is_cancelled_and_first_copy_is_not_touched(self):
 		self.two_downloads(new_progress=0.01)
 		self.assertTrue(self.guard())
 		self.assertEqual(self.qbt.deleted, [("new", True)])
-		self.assertEqual(self.tree(), sorted([
-			f"Film (2026)/{self.OLD}.mkv", f"Film (2026)/{self.OLD}.nfo",
-		]))
-		self.rescan.assert_called_once_with([7])
+		self.assertEqual(self.tree(), [f"{self.OLD}.mkv", f"{self.OLD}.nfo"])
+		self.assertEqual(self.qbt.files["old"], [f"{self.OLD}.mkv"])
+		self.assertFalse(self.movie_dir.exists())
+		self.unmonitor.assert_called_once_with(7)
+
+	def test_first_copy_in_a_release_folder_is_not_touched_either(self):
+		self.qbt.add("old", [f"{self.OLD}/{self.OLD}.mkv"])
+		(self.root / self.OLD / "folder.jpg").write_text("art")
+		self.qbt.add("new", [f"{self.NEW}.mkv"], progress=0.01)
+		self.grab("old", "2026-12-23 08:39")
+		self.grab("new", "2026-12-23 13:44")
+		self.assertTrue(self.guard())
+		self.assertEqual(self.tree(), [f"{self.OLD}/{self.OLD}.mkv", f"{self.OLD}/folder.jpg"])
 
 	def test_manual_or_unknown_grab_is_never_cancelled(self):
 		for source in ("InteractiveSearch", "UserInvokedSearch", ""):
@@ -1147,13 +1153,7 @@ class MissedImportTests(unittest.TestCase):
 				)
 				self.assertFalse(self.guard())
 				self.assertEqual(self.qbt.deleted, [])
-
-	def test_grab_is_kept_when_profile_allows_upgrades(self):
-		self.two_downloads(new_progress=0.01)
-		self.sql("update QualityProfiles set UpgradeAllowed = 1")
-		self.assertTrue(self.guard())
-		self.assertEqual(self.qbt.deleted, [])
-		self.assertTrue((self.movie_dir / f"{self.OLD}.mkv").is_file())
+				self.unmonitor.assert_not_called()
 
 	def test_grab_is_kept_when_there_is_no_usable_first_copy(self):
 		self.two_downloads(new_progress=0.01)
@@ -1166,14 +1166,6 @@ class MissedImportTests(unittest.TestCase):
 		self.sql("update Movies set MovieFileId = 12")
 		self.assertFalse(self.guard())
 		self.assertEqual(self.qbt.deleted, [])
-
-	def test_guard_leaves_a_fresh_download_for_radarr_to_import(self):
-		self.two_downloads(new_progress=0.01)
-		self.qbt.torrents["old"]["completion_on"] = arr_qbt_sync.time.time() - 30
-		self.assertTrue(self.guard())
-		self.assertEqual(self.qbt.deleted, [("new", True)])
-		self.assertTrue((self.root / f"{self.OLD}.mkv").is_file())
-		self.rescan.assert_not_called()
 
 	def test_grab_hook_returns_to_radarr_at_once(self):
 		with mock.patch.dict(os.environ, {

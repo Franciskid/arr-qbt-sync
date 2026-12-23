@@ -25,13 +25,7 @@ RECHECK_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_RECHECK_TIMEOUT_SECONDS", "1800
 LOCATION_SETTLE_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_LOCATION_SETTLE_TIMEOUT_SECONDS", "300"))
 ROOT_LEVEL_RENAME_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", "120"))
 
-# Recovered torrents leave Radarr's category, otherwise Radarr would keep trying
-# to import a file that already sits in the movie folder.
-RECOVERED_CATEGORY = os.getenv("ARR_QBT_RECOVERED_CATEGORY", "radarr-recovered")
 RELEASE_SOURCE_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_RELEASE_SOURCE_TIMEOUT_SECONDS", "60"))
-# Radarr imports a finished download within about a minute. Leave it alone until
-# that chance has clearly passed.
-IMPORT_GRACE_SECONDS = int(os.getenv("ARR_QBT_IMPORT_GRACE_SECONDS", "600"))
 AUTOMATIC_RELEASE_SOURCES = {"rss", "search", "releasepush"}
 
 _logger = logging.getLogger("arr_qbt_sync")
@@ -922,24 +916,6 @@ class QBittorrentClient:
 			data={"hashes": download_id},
 		)
 
-	def set_category(self, download_id, category, save_path):
-		log(f"qBittorrent setCategory: {download_id} -> {category}")
-		try:
-			self._request(
-				"/api/v2/torrents/createCategory",
-				method="POST",
-				data={"category": category, "savePath": save_path},
-			)
-		except urllib.error.HTTPError as error:
-			# 409 means the category already exists.
-			if error.code != 409:
-				raise
-		self._request(
-			"/api/v2/torrents/setCategory",
-			method="POST",
-			data={"hashes": download_id, "category": category},
-		)
-
 	def stop(self, download_id):
 		self._post_with_fallback(
 			["/api/v2/torrents/stop", "/api/v2/torrents/pause"],
@@ -1380,7 +1356,6 @@ def recover_radarr_torrent(qbt, torrent, movie):
 	qbt.resume(download_id)
 	if folder_moved:
 		move_release_folder_leftovers(torrent, old_root, movie["path_arr"])
-	qbt.set_category(download_id, RECOVERED_CATEGORY, library_root_qbt)
 	log(
 		"Radarr recovery re-pointed completed download: "
 		f"{movie['title']} ({movie['year']}) -> {desired_rel}"
@@ -1513,31 +1488,19 @@ def radarr_release_source(download_id, db_path=Path("/config/radarr.db"), timeou
 		time.sleep(2)
 
 
-def radarr_upgrades_allowed(movie_id, db_path=Path("/config/radarr.db")):
-	row = radarr_db_row(
-		"""
-		select q.UpgradeAllowed
-		from Movies m
-		join QualityProfiles q on q.Id = m.QualityProfileId
-		where m.Id = ?
-		""",
-		(movie_id,),
-		db_path,
-	)
-	# Without an answer, assume upgrades are wanted so nothing gets cancelled.
-	return True if row is None else bool(row[0])
-
-
 def guard_radarr_grab(qbt, movie_id, download_id, db_path=Path("/config/radarr.db")):
 	"""
-	Stop Radarr from downloading a movie it already has but never imported.
+	Cancel an automatic grab of a movie that is already downloaded.
 
-	Radarr only knows about imported files. If an import was missed, the next
-	matching release looks like a first copy and lands beside the existing one.
+	Downloads stay where qBittorrent put them, so Radarr never counts them as
+	imported and sees the movie as missing. The next matching release would land
+	beside the first one. The existing copy is never moved, renamed or deleted.
 	"""
 	torrents = {
 		torrent.get("hash", "").lower(): torrent for torrent in qbt.get_torrents()
 	}
+	if download_id not in torrents:
+		return False
 	existing = None
 	for other_id, movie in missing_radarr_movies_by_download_id(db_path).items():
 		torrent = torrents.get(other_id)
@@ -1559,36 +1522,31 @@ def guard_radarr_grab(qbt, movie_id, download_id, db_path=Path("/config/radarr.d
 
 	torrent, files = existing
 	log(f"Radarr grabbed a movie that is already downloaded: {torrent.get('name')}")
-	if radarr_upgrades_allowed(movie_id, db_path):
-		log("Grab kept; the quality profile allows upgrades")
-	elif download_id in torrents:
-		remove_duplicate_torrent(
-			qbt, torrents[download_id], torrent_file_paths(torrent, files)
-		)
-
-	if time.time() - torrent.get("completion_on", 0) < IMPORT_GRACE_SECONDS:
-		log("Recovery left to Radarr; the existing download finished moments ago")
-		return True
-	recover_missing_radarr_downloads(
-		qbt, db_path, movie_id=movie_id, on_recovered=trigger_radarr_rescan
-	)
+	remove_duplicate_torrent(qbt, torrents[download_id], torrent_file_paths(torrent, files))
+	unmonitor_radarr_movie(movie_id)
 	return True
 
 
-def handle_radarr_background_event(event_type, qbt):
-	try:
-		movie_id = int(os.getenv("radarr_movie_id", ""))
-	except ValueError:
-		log(f"Ignoring {event_type} without a movie id")
-		return
-	if event_type == "Grab":
-		download_id = os.getenv("radarr_download_id", "").strip().lower()
-		if download_id:
-			guard_radarr_grab(qbt, movie_id, download_id)
-		return
-	recover_missing_radarr_downloads(
-		qbt, movie_id=movie_id, on_recovered=trigger_radarr_rescan
+def unmonitor_radarr_movie(movie_id, config=None):
+	"""Stop Radarr from looking for a movie that is already downloaded."""
+	config = config or radarr_api_config()
+	if not config:
+		log("Radarr unmonitor skipped; API config is unavailable")
+		return False
+	request = urllib.request.Request(
+		config["url"] + "/api/v3/movie/editor",
+		data=json.dumps({"movieIds": [movie_id], "monitored": False}).encode(),
+		headers={"Content-Type": "application/json", "X-Api-Key": config["api_key"]},
+		method="PUT",
 	)
+	try:
+		with urllib.request.urlopen(request, timeout=30):
+			pass
+	except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
+		log(f"Radarr unmonitor request failed for movie {movie_id}: {error}")
+		return False
+	log(f"Radarr stopped monitoring movie {movie_id}; it is already downloaded")
+	return True
 
 
 def run_in_background():
@@ -2057,15 +2015,20 @@ def main():
 		fail("Could not detect Sonarr or Radarr environment")
 
 	event_type = os.getenv(f"{app_name}_eventtype", "")
-	if app_name == "radarr" and event_type in ("Grab", "ManualInteractionRequired"):
+	if app_name == "radarr" and event_type == "Grab":
 		if os.getenv("radarr_download_client_type", "qbittorrent").lower() != "qbittorrent":
 			return
 		if not os.getenv("ARR_QBT_BACKGROUND"):
 			run_in_background()
 			return
+		movie_id = os.getenv("radarr_movie_id", "")
+		download_id = os.getenv("radarr_download_id", "").strip().lower()
+		if not movie_id.isdigit() or not download_id:
+			log("Ignoring Grab without a movie or download id")
+			return
 		qbt = QBittorrentClient()
 		qbt.login()
-		handle_radarr_background_event(event_type, qbt)
+		guard_radarr_grab(qbt, int(movie_id), download_id)
 		return
 
 	event = collect_event(app_name)

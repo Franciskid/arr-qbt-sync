@@ -47,39 +47,39 @@ same torrent from its new location.
 1. Edit `config.json` so the Arr paths match the paths seen by qBittorrent.
 2. Mount this directory in both Arr containers, for example at `/scripts`.
 3. Add `/scripts/arr_qbt_sync.py` as a Custom Script notification for download
-   and upgrade events. In Radarr, also tick On Grab and On Manual Interaction
-   Required so missed imports get caught (see below).
+   and upgrade events. In Radarr, also tick On Grab if you leave Completed
+   Download Handling off (see below).
 4. Set `ARR_QBT_HOST`, `ARR_QBT_PORT`, `ARR_QBT_USERNAME`, and
    `ARR_QBT_PASSWORD` in the Arr containers.
 5. To make Jellyfin scan after each completed sync, set
    `ARR_QBT_JELLYFIN_URL` and `ARR_QBT_JELLYFIN_API_KEY`.
 
-Keep Completed Download Handling enabled in Radarr and Sonarr (Settings >
-Download Clients). It starts the import, and this script only runs after an
-import. With it off, Radarr never learns that a movie arrived and downloads the
-next matching release as well.
+The import part needs Completed Download Handling enabled: Arr imports the file
+into its own folder, then calls this script.
 
-Turn off "Remove Completed" on the qBittorrent client. The torrent points at the
-library file, so removing it with its data would delete the movie.
+## Radarr without imports
 
-## Missed Radarr imports
+You can leave Completed Download Handling off in Radarr and let qBittorrent
+download straight into the movie library. Movies then stay exactly where
+qBittorrent put them, with no `Movie (Year)` folder.
 
-If a download finished but Radarr still shows the movie as missing, the script
-moves the torrent into the movie folder, rechecks it and asks Radarr to rescan.
-Recovered torrents move to the `radarr-recovered` category so Radarr stops
-tracking them. This runs in three cases:
+The catch is that Radarr still shows those movies as missing, so it may download
+another release later. With On Grab ticked, the script checks each new download.
+If the movie already has a finished one and Radarr picked the new release by
+itself, the script cancels the new download and stops monitoring the movie. The
+existing files are never moved. Releases you pick by hand are never cancelled.
 
-- Radarr grabs a movie that already has a finished download. If Radarr picked
-  the release by itself and the quality profile doesn't allow upgrades, the new
-  download is cancelled. Releases you pick by hand are never cancelled.
-- Radarr reports that a download needs manual interaction.
-- You run it yourself for every movie, inside the Radarr container:
+## Moving movies into Radarr's folders
 
-  ```
-  ARR_QBT_RECOVER_MISSING_RADARR=1 python3 /scripts/arr_qbt_sync.py
-  ```
+If you want Radarr to count those downloads, this moves each one into its movie
+folder, rechecks it and asks Radarr to rescan. It only runs by hand, inside the
+Radarr container:
 
-When a movie has several finished downloads, the newest one is kept and the
+```
+ARR_QBT_RECOVER_MISSING_RADARR=1 python3 /scripts/arr_qbt_sync.py
+```
+
+When a movie has several finished downloads, the newest one is used and the
 others are left alone. Add `ARR_QBT_DELETE_SUPERSEDED=1` to delete them, with
 their files, once the kept copy passes its recheck.
 
