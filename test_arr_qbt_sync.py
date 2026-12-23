@@ -768,7 +768,9 @@ class RadarrRecoveryTests(unittest.TestCase):
 		qbt.rename_folder.return_value = True
 		qbt.wait_for_recheck.return_value = {"progress": 1}
 
-		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars:
+		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars, \
+			mock.patch.object(arr_qbt_sync, "torrent_videos_on_disk", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "wait_for_torrent_paths", return_value=True):
 			recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
 
 		self.assertEqual(recovered, [638, 639])
@@ -827,7 +829,9 @@ class RadarrRecoveryTests(unittest.TestCase):
 		qbt.wait_for_location_settle.return_value = {"save_path": "/media3/Movies"}
 		qbt.wait_for_recheck.return_value = {"progress": 1}
 
-		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars:
+		with mock.patch.object(arr_qbt_sync, "move_matching_sidecars") as move_sidecars, \
+			mock.patch.object(arr_qbt_sync, "torrent_videos_on_disk", return_value=True), \
+			mock.patch.object(arr_qbt_sync, "wait_for_torrent_paths", return_value=True):
 			recovered = arr_qbt_sync.recover_missing_radarr_downloads(qbt, db_path)
 
 		self.assertEqual(recovered, [511])
@@ -925,6 +929,262 @@ class RadarrRecoveryTests(unittest.TestCase):
 		)
 		self.assertTrue(all(request.full_url == "http://radarr/api/v3/command" for request in requests))
 		self.assertTrue(all(request.get_method() == "POST" for request in requests))
+
+
+class FakeQbt:
+	"""Keeps torrents in memory and moves or deletes their files on disk like qBittorrent."""
+
+	def __init__(self, root):
+		self.root = Path(root)
+		self.torrents = {}
+		self.files = {}
+		self.deleted = []
+
+	def add(self, download_id, names, progress=1, on_disk=True, completion_on=1):
+		self.torrents[download_id] = {
+			"hash": download_id, "name": names[0], "progress": progress,
+			"save_path": str(self.root), "completion_on": completion_on,
+			"category": "radarr",
+		}
+		self.files[download_id] = list(names)
+		for name in names if on_disk else []:
+			path = self.root / name
+			path.parent.mkdir(parents=True, exist_ok=True)
+			path.write_text(download_id)
+
+	def get_torrents(self):
+		return list(self.torrents.values())
+
+	def get_torrent(self, download_id):
+		return self.torrents[download_id]
+
+	def get_files(self, download_id):
+		return [{"name": name} for name in self.files[download_id]]
+
+	def _rename(self, download_id, pairs):
+		for old, new in pairs:
+			(self.root / new).parent.mkdir(parents=True, exist_ok=True)
+			os.replace(self.root / old, self.root / new)
+		self.files[download_id] = [new for _, new in pairs]
+		return True
+
+	def rename_file(self, download_id, old_path, new_path):
+		return self._rename(download_id, [
+			(name, new_path if name == old_path else name) for name in self.files[download_id]
+		])
+
+	def rename_folder(self, download_id, old_path, new_path):
+		return self._rename(download_id, [
+			(name, arr_qbt_sync.replace_relative_root(name, old_path, new_path))
+			for name in self.files[download_id]
+		])
+
+	def delete_torrent(self, download_id, delete_files=False):
+		self.deleted.append((download_id, delete_files))
+		for name in self.files.pop(download_id) if delete_files else []:
+			(self.root / name).unlink(missing_ok=True)
+		self.torrents.pop(download_id)
+
+	def set_category(self, download_id, category, _save_path):
+		self.torrents[download_id]["category"] = category
+
+	def recheck(self, _download_id):
+		pass
+
+	def resume(self, _download_id):
+		pass
+
+	def wait_for_recheck(self, download_id):
+		return self.torrents[download_id]
+
+
+class MissedImportTests(unittest.TestCase):
+	OLD = "Film.2026.MULTi.1080p.WEB.H265-AAA"
+	NEW = "Film.2026.PROPER.MULTi.1080p.WEB.x264-BBB"
+
+	def setUp(self):
+		temp_dir = tempfile.TemporaryDirectory()
+		self.addCleanup(temp_dir.cleanup)
+		self.root = Path(temp_dir.name).resolve() / "Movies"
+		self.root.mkdir()
+		self.movie_dir = self.root / "Film (2026)"
+		self.db_path = Path(temp_dir.name) / "radarr.db"
+		connection = sqlite3.connect(self.db_path)
+		connection.executescript(
+			"""
+			create table MovieMetadata (Id integer primary key, Title text, Year integer);
+			create table QualityProfiles (Id integer primary key, UpgradeAllowed integer);
+			create table Movies (
+				Id integer primary key, Path text, MovieFileId integer,
+				MovieMetadataId integer, QualityProfileId integer
+			);
+			create table History (
+				Id integer primary key, Date text, Data text, EventType integer,
+				DownloadId text, MovieId integer
+			);
+			insert into MovieMetadata values (1, 'Film', 2026);
+			insert into QualityProfiles values (1, 0);
+			"""
+		)
+		connection.execute("insert into Movies values (7, ?, 0, 1, 1)", (str(self.movie_dir),))
+		connection.commit()
+		connection.close()
+		paths = mock.patch.dict(
+			arr_qbt_sync.ARR_TO_QBT_PATHS, {str(self.root): str(self.root)}, clear=True
+		)
+		paths.start()
+		self.addCleanup(paths.stop)
+		rescan = mock.patch.object(arr_qbt_sync, "trigger_radarr_rescan")
+		self.rescan = rescan.start()
+		self.addCleanup(rescan.stop)
+		self.qbt = FakeQbt(self.root)
+
+	def sql(self, statement, params=()):
+		connection = sqlite3.connect(self.db_path)
+		connection.execute(statement, params)
+		connection.commit()
+		connection.close()
+
+	def grab(self, download_id, date, source="Rss"):
+		self.sql(
+			"insert into History (Date, Data, EventType, DownloadId, MovieId) values (?, ?, 1, ?, 7)",
+			(date, json.dumps({"releaseSource": source}), download_id.upper()),
+		)
+
+	def two_downloads(self, new_progress=1):
+		self.qbt.add("old", [f"{self.OLD}.mkv"])
+		(self.root / f"{self.OLD}.nfo").write_text("nfo")
+		self.qbt.add("new", [f"{self.NEW}/{self.NEW}.mkv"], progress=new_progress)
+		(self.root / self.NEW / "folder.jpg").write_text("art")
+		self.grab("old", "2026-12-23 08:39")
+		self.grab("new", "2026-12-23 13:44")
+
+	def recover(self, **kwargs):
+		return arr_qbt_sync.recover_missing_radarr_downloads(self.qbt, self.db_path, **kwargs)
+
+	def guard(self, download_id="new"):
+		with mock.patch.object(arr_qbt_sync, "RELEASE_SOURCE_TIMEOUT_SECONDS", 0):
+			return arr_qbt_sync.guard_radarr_grab(self.qbt, 7, download_id, self.db_path)
+
+	def tree(self):
+		return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*") if path.is_file())
+
+	def test_recovery_keeps_newest_and_does_not_mix_older_copy_in(self):
+		self.two_downloads()
+		self.assertEqual(self.recover(), [7])
+		self.assertEqual(self.tree(), sorted([
+			f"Film (2026)/{self.NEW}.mkv", "Film (2026)/folder.jpg",
+			f"{self.OLD}.mkv", f"{self.OLD}.nfo",
+		]))
+		self.assertFalse((self.root / self.NEW).exists())
+		self.assertEqual(self.qbt.deleted, [])
+		self.assertEqual(self.qbt.torrents["new"]["category"], arr_qbt_sync.RECOVERED_CATEGORY)
+
+	def test_recovery_deletes_older_copy_and_its_sidecars_on_request(self):
+		self.two_downloads()
+		(self.root / "Other.2026.nfo").write_text("other movie")
+		self.recover(delete_superseded=True)
+		self.assertEqual(self.tree(), sorted([
+			f"Film (2026)/{self.NEW}.mkv", "Film (2026)/folder.jpg", "Other.2026.nfo",
+		]))
+		self.assertEqual(self.qbt.deleted, [("old", True)])
+
+	def test_nothing_is_deleted_when_the_kept_copy_fails_its_recheck(self):
+		self.two_downloads()
+		self.qbt.wait_for_recheck = lambda _download_id: {"progress": 0.4}
+		self.assertEqual(self.recover(delete_superseded=True), [])
+		self.assertEqual(self.qbt.deleted, [])
+
+	def test_recovery_falls_back_when_the_newest_video_is_gone(self):
+		self.two_downloads()
+		(self.root / self.NEW / f"{self.NEW}.mkv").unlink()
+		self.assertEqual(self.recover(), [7])
+		self.assertTrue((self.movie_dir / f"{self.OLD}.mkv").is_file())
+
+	def test_recovery_stops_when_qbittorrent_ignores_the_rename(self):
+		self.qbt.add("old", [f"{self.OLD}.mkv"])
+		self.grab("old", "2026-12-23 08:39")
+		self.qbt.rename_file = lambda *_args: True
+		with mock.patch.object(arr_qbt_sync, "ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", 0):
+			self.assertEqual(self.recover(), [])
+		self.assertEqual(self.tree(), [f"{self.OLD}.mkv"])
+
+	def test_recovery_accepts_a_movie_split_in_parts(self):
+		self.qbt.add("old", ["Film/Film.1080p.part 1.mkv", "Film/Film.1080p.part 2.mkv"])
+		self.grab("old", "2026-12-23 08:39")
+		self.assertEqual(self.recover(), [7])
+		self.assertEqual(self.tree(), [
+			"Film (2026)/Film.1080p.part 1.mkv", "Film (2026)/Film.1080p.part 2.mkv",
+		])
+
+	def test_shared_file_survives_duplicate_removal(self):
+		self.qbt.add("old", [f"{self.OLD}.mkv"])
+		self.qbt.add("new", [f"{self.OLD}.mkv"])
+		kept = arr_qbt_sync.torrent_file_paths(
+			self.qbt.get_torrent("old"), self.qbt.get_files("old")
+		)
+		arr_qbt_sync.remove_duplicate_torrent(self.qbt, self.qbt.get_torrent("new"), kept)
+		self.assertEqual(self.qbt.deleted, [("new", False)])
+		self.assertEqual(self.tree(), [f"{self.OLD}.mkv"])
+
+	def test_automatic_second_grab_is_cancelled_and_first_copy_registered(self):
+		self.two_downloads(new_progress=0.01)
+		self.assertTrue(self.guard())
+		self.assertEqual(self.qbt.deleted, [("new", True)])
+		self.assertEqual(self.tree(), sorted([
+			f"Film (2026)/{self.OLD}.mkv", f"Film (2026)/{self.OLD}.nfo",
+		]))
+		self.rescan.assert_called_once_with([7])
+
+	def test_manual_or_unknown_grab_is_never_cancelled(self):
+		for source in ("InteractiveSearch", "UserInvokedSearch", ""):
+			with self.subTest(source=source):
+				self.sql("delete from History")
+				self.two_downloads(new_progress=0.01)
+				self.sql(
+					"update History set Data = ? where DownloadId = 'NEW'",
+					(json.dumps({"releaseSource": source}),),
+				)
+				self.assertFalse(self.guard())
+				self.assertEqual(self.qbt.deleted, [])
+
+	def test_grab_is_kept_when_profile_allows_upgrades(self):
+		self.two_downloads(new_progress=0.01)
+		self.sql("update QualityProfiles set UpgradeAllowed = 1")
+		self.assertTrue(self.guard())
+		self.assertEqual(self.qbt.deleted, [])
+		self.assertTrue((self.movie_dir / f"{self.OLD}.mkv").is_file())
+
+	def test_grab_is_kept_when_there_is_no_usable_first_copy(self):
+		self.two_downloads(new_progress=0.01)
+		(self.root / f"{self.OLD}.mkv").unlink()
+		self.assertFalse(self.guard())
+		self.assertEqual(self.qbt.deleted, [])
+
+	def test_grab_is_ignored_once_radarr_has_the_movie(self):
+		self.two_downloads(new_progress=0.01)
+		self.sql("update Movies set MovieFileId = 12")
+		self.assertFalse(self.guard())
+		self.assertEqual(self.qbt.deleted, [])
+
+	def test_guard_leaves_a_fresh_download_for_radarr_to_import(self):
+		self.two_downloads(new_progress=0.01)
+		self.qbt.torrents["old"]["completion_on"] = arr_qbt_sync.time.time() - 30
+		self.assertTrue(self.guard())
+		self.assertEqual(self.qbt.deleted, [("new", True)])
+		self.assertTrue((self.root / f"{self.OLD}.mkv").is_file())
+		self.rescan.assert_not_called()
+
+	def test_grab_hook_returns_to_radarr_at_once(self):
+		with mock.patch.dict(os.environ, {
+			"radarr_eventtype": "Grab", "radarr_movie_id": "7", "radarr_download_id": "NEW",
+		}, clear=False), \
+			mock.patch.object(arr_qbt_sync.subprocess, "Popen") as popen, \
+			mock.patch.object(arr_qbt_sync, "QBittorrentClient") as client:
+			arr_qbt_sync.main()
+		client.assert_not_called()
+		self.assertEqual(popen.call_args.kwargs["env"]["ARR_QBT_BACKGROUND"], "1")
+		self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
 
 class FinalizeRepointTests(unittest.TestCase):
