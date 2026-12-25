@@ -927,6 +927,192 @@ class RadarrRecoveryTests(unittest.TestCase):
 		self.assertTrue(all(request.get_method() == "POST" for request in requests))
 
 
+class FakeArr:
+	"""Answers the Arr API calls and keeps the commands it was sent."""
+
+	def __init__(self, history, candidates):
+		self.history = history
+		self.candidates = candidates
+		self.paths = []
+		self.commands = []
+
+	def __call__(self, _config, path, payload=None):
+		self.paths.append(path)
+		if path.startswith("history?"):
+			return {"records": self.history}
+		if path.startswith("manualimport?"):
+			return self.candidates
+		if path == "command":
+			self.commands.append(payload)
+			return {"id": 1}
+		raise AssertionError(f"unexpected API call: {path}")
+
+
+class BlockedImportTests(unittest.TestCase):
+	"""
+	Sonarr grabbed "Harry Potter And The Philosophers Stone" for the series
+	"Harry Potter" by ID, then refused to import it because the names differ.
+	"""
+
+	RELEASE = "Harry.Potter.And.The.Philosophers.Stone.S01E01.PROPER.MULTi.HDR.DV.2160p.WEB.H265-SUPPLY"
+	DOWNLOAD_ID = "BD4AF5BB6FCAA7F394EA89F886E38C174BB5CBB6"
+
+	def sonarr_env(self, **changes):
+		env = {
+			"sonarr_eventtype": "ManualInteractionRequired",
+			"sonarr_series_id": "341",
+			"sonarr_download_client": "qBittorrent",
+			"sonarr_download_id": self.DOWNLOAD_ID,
+			"sonarr_download_title": self.RELEASE,
+		}
+		env.update(changes)
+		return env
+
+	def grab(self, match_type="Id", series_id=341):
+		return {
+			"eventType": "grabbed",
+			"seriesId": series_id,
+			"data": {"seriesMatchType": match_type, "releaseSource": "Rss"},
+		}
+
+	def candidate(self, name=None, series_id=341, episodes=(24302,), rejections=()):
+		name = name or self.RELEASE
+		return {
+			"path": f"/tv6/{self.RELEASE}/{name}.mkv",
+			"folderName": self.RELEASE,
+			"series": {"id": series_id} if series_id else None,
+			"episodes": [{"id": episode} for episode in episodes],
+			"quality": {"quality": {"id": 18}, "revision": {"version": 2}},
+			"languages": [{"id": 2, "name": "French"}],
+			"releaseGroup": "SUPPLY",
+			"indexerFlags": 1,
+			"releaseType": "singleEpisode",
+			"rejections": [{"reason": reason} for reason in rejections],
+		}
+
+	def run_main(self, env, arr):
+		with (
+			mock.patch.dict(os.environ, env, clear=True),
+			mock.patch.object(arr_qbt_sync, "arr_api_config", return_value={"url": "", "api_key": "k"}),
+			mock.patch.object(arr_qbt_sync, "arr_api_request", side_effect=arr),
+			mock.patch.object(arr_qbt_sync, "QBittorrentClient") as qbt,
+		):
+			arr_qbt_sync.main()
+		qbt.assert_not_called()
+
+	def test_sonarr_download_blocked_on_id_match_is_imported(self):
+		arr = FakeArr([self.grab()], [self.candidate()])
+		self.run_main(self.sonarr_env(), arr)
+		self.assertEqual(arr.commands, [{
+			"name": "ManualImport",
+			"importMode": "auto",
+			"files": [{
+				"path": f"/tv6/{self.RELEASE}/{self.RELEASE}.mkv",
+				"folderName": self.RELEASE,
+				"seriesId": 341,
+				"episodeIds": [24302],
+				"quality": {"quality": {"id": 18}, "revision": {"version": 2}},
+				"languages": [{"id": 2, "name": "French"}],
+				"releaseGroup": "SUPPLY",
+				"indexerFlags": 1,
+				"releaseType": "singleEpisode",
+				"downloadId": self.DOWNLOAD_ID,
+			}],
+		}])
+
+	def test_season_pack_blocked_on_id_match_imports_every_episode(self):
+		arr = FakeArr([self.grab()], [
+			self.candidate(f"Inspecteur.Barnaby.S20E0{number}", episodes=(number,))
+			for number in range(1, 5)
+		])
+		self.run_main(self.sonarr_env(), arr)
+		self.assertEqual([item["episodeIds"] for item in arr.commands[0]["files"]], [[1], [2], [3], [4]])
+
+	def test_radarr_download_blocked_on_id_match_is_imported(self):
+		arr = FakeArr(
+			[{"eventType": "grabbed", "movieId": 12, "data": {"movieMatchType": "Id"}}],
+			[{
+				"path": "/movies6/The.Further.Mis-Adventures.Of.Cliff.Booth.2026.mkv",
+				"movie": {"id": 12},
+				"rejections": [],
+			}],
+		)
+		self.run_main({
+			"radarr_eventtype": "ManualInteractionRequired",
+			"radarr_movie_id": "12",
+			"radarr_download_client": "qBittorrent",
+			"radarr_download_id": "337D03E224079FB7C5EBA25D3CB49B75427B445E",
+		}, arr)
+		imported = arr.commands[0]["files"][0]
+		self.assertEqual(imported["movieId"], 12)
+		self.assertNotIn("episodeIds", imported)
+
+	def test_other_blocked_imports_are_left_alone(self):
+		cases = {
+			"matched by name": [self.grab(match_type="Title")],
+			"grabbed for another series": [self.grab(series_id=99)],
+			"never grabbed": [],
+		}
+		for name, history in cases.items():
+			with self.subTest(name):
+				arr = FakeArr(history, [self.candidate()])
+				self.run_main(self.sonarr_env(), arr)
+				self.assertEqual(arr.commands, [])
+
+	def test_latest_grab_decides(self):
+		arr = FakeArr([self.grab(match_type="Title"), self.grab()], [self.candidate()])
+		self.run_main(self.sonarr_env(), arr)
+		self.assertEqual(arr.commands, [])
+
+	def test_only_files_sonarr_accepts_are_imported(self):
+		arr = FakeArr([self.grab()], [
+			self.candidate("good"),
+			self.candidate("sample", rejections=["Sample"]),
+			self.candidate("other-series", series_id=99),
+			self.candidate("no-series", series_id=None),
+			self.candidate("no-episode", episodes=()),
+		])
+		self.run_main(self.sonarr_env(), arr)
+		self.assertEqual(
+			[Path(item["path"]).stem for item in arr.commands[0]["files"]],
+			["good"],
+		)
+
+	def test_nothing_is_sent_when_every_file_is_refused(self):
+		arr = FakeArr([self.grab()], [self.candidate(rejections=["Not an upgrade"])])
+		self.run_main(self.sonarr_env(), arr)
+		self.assertEqual(arr.commands, [])
+
+	def test_unknown_series_is_left_alone(self):
+		arr = FakeArr([self.grab()], [self.candidate()])
+		self.run_main(self.sonarr_env(sonarr_series_id=""), arr)
+		self.assertEqual(arr.paths, [])
+
+	def test_other_download_clients_are_ignored(self):
+		arr = FakeArr([self.grab()], [self.candidate()])
+		with self.assertRaises(SystemExit) as stopped:
+			self.run_main(self.sonarr_env(sonarr_download_client="SABnzbd"), arr)
+		self.assertEqual(stopped.exception.code, 0)
+		self.assertEqual(arr.paths, [])
+
+	def test_api_failure_exits_with_an_error(self):
+		def refuse(*_args, **_kwargs):
+			raise urllib.error.URLError("refused")
+
+		with self.assertRaises(SystemExit) as stopped:
+			self.run_main(self.sonarr_env(), refuse)
+		self.assertEqual(stopped.exception.code, 1)
+
+	def test_api_config_uses_port_and_url_base(self):
+		with tempfile.TemporaryDirectory() as folder:
+			path = Path(folder) / "config.xml"
+			path.write_text("<Config><ApiKey>k</ApiKey><UrlBase>/sonarr</UrlBase></Config>")
+			self.assertEqual(
+				arr_qbt_sync.arr_api_config("sonarr", path),
+				{"url": "http://127.0.0.1:8989/sonarr", "api_key": "k"},
+			)
+
+
 class FinalizeRepointTests(unittest.TestCase):
 	def _state(self):
 		return {

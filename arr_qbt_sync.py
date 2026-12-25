@@ -23,6 +23,10 @@ RECHECK_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_RECHECK_TIMEOUT_SECONDS", "1800
 LOCATION_SETTLE_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_LOCATION_SETTLE_TIMEOUT_SECONDS", "300"))
 ROOT_LEVEL_RENAME_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_ROOT_LEVEL_RENAME_TIMEOUT_SECONDS", "120"))
 
+ARR_API_TIMEOUT_SECONDS = int(os.getenv("ARR_QBT_ARR_API_TIMEOUT_SECONDS", "120"))
+ARR_DEFAULT_PORTS = {"sonarr": "8989", "radarr": "7878"}
+ARR_ITEM_KIND = {"sonarr": "series", "radarr": "movie"}
+
 _logger = logging.getLogger("arr_qbt_sync")
 _logger.setLevel(logging.DEBUG)
 try:
@@ -1314,28 +1318,155 @@ def recover_missing_radarr_downloads(qbt, db_path=Path("/config/radarr.db")):
 	return recovered_movie_ids
 
 
-def radarr_api_config(config_path=Path("/config/config.xml")):
+def arr_api_config(app_name, config_path=Path("/config/config.xml")):
 	if not config_path.exists():
 		return None
 	try:
 		root = ET.parse(config_path).getroot()
 	except (ET.ParseError, OSError) as error:
-		log(f"Radarr rescan skipped; unable to read config.xml: {error}")
+		log(f"Unable to read {app_name} config.xml: {error}")
 		return None
 	api_key = root.findtext("ApiKey")
-	port = root.findtext("Port") or "7878"
+	port = root.findtext("Port") or ARR_DEFAULT_PORTS[app_name]
+	url_base = (root.findtext("UrlBase") or "").strip("/")
 	if not api_key:
 		return None
 	return {
-		"url": f"http://127.0.0.1:{port}",
+		"url": f"http://127.0.0.1:{port}" + (f"/{url_base}" if url_base else ""),
 		"api_key": api_key,
 	}
+
+
+def arr_api_request(config, path, payload=None):
+	request = urllib.request.Request(
+		config["url"] + "/api/v3/" + path,
+		data=None if payload is None else json.dumps(payload).encode(),
+		headers={
+			"Content-Type": "application/json",
+			"X-Api-Key": config["api_key"],
+		},
+		method="GET" if payload is None else "POST",
+	)
+	with urllib.request.urlopen(request, timeout=ARR_API_TIMEOUT_SECONDS) as response:
+		body = response.read()
+	return json.loads(body) if body else None
+
+
+def grab_was_matched_by_id(app_name, config, download_id, item_id):
+	"""
+	True when Arr picked this release for the item by its ID, not its name.
+
+	Arr grabs those releases on its own but then refuses to import them. Any
+	other reason for a blocked import still needs a person to look at it.
+	"""
+	query = urllib.parse.urlencode({
+		"downloadId": download_id,
+		"pageSize": 100,
+		"sortKey": "date",
+		"sortDirection": "descending",
+	})
+	records = (arr_api_request(config, f"history?{query}") or {}).get("records", [])
+	grab = next((record for record in records if record.get("eventType") == "grabbed"), None)
+	if not grab:
+		return False
+	kind = ARR_ITEM_KIND[app_name]
+	return (
+		grab.get(f"{kind}Id") == item_id
+		and (grab.get("data") or {}).get(f"{kind}MatchType", "").lower() == "id"
+	)
+
+
+def manual_import_file(app_name, candidate, download_id, item_id):
+	"""Turn a manual import candidate into a command file, or None to skip it."""
+	path = candidate.get("path", "")
+	kind = ARR_ITEM_KIND[app_name]
+	reasons = [item.get("reason", "") for item in candidate.get("rejections") or []]
+	if reasons:
+		log(f"Not importing {path}: {'; '.join(reasons)}")
+		return None
+	if (candidate.get(kind) or {}).get("id") != item_id:
+		log(f"Not importing {path}: {app_name} did not match it to {kind} {item_id}")
+		return None
+
+	command_file = {
+		"path": path,
+		"folderName": candidate.get("folderName"),
+		f"{kind}Id": item_id,
+		"quality": candidate.get("quality"),
+		"languages": candidate.get("languages"),
+		"releaseGroup": candidate.get("releaseGroup"),
+		"indexerFlags": candidate.get("indexerFlags", 0),
+		"downloadId": download_id,
+	}
+	if app_name == "sonarr":
+		episode_ids = [episode["id"] for episode in candidate.get("episodes") or []]
+		if not episode_ids:
+			log(f"Not importing {path}: no matching episode")
+			return None
+		command_file["episodeIds"] = episode_ids
+		command_file["releaseType"] = candidate.get("releaseType", "unknown")
+	return command_file
+
+
+def handle_manual_interaction_event(app_name, config=None):
+	"""
+	Import a finished download that Arr blocked because only its ID matched.
+
+	Arr sends a normal import event afterwards, and that one moves the torrent.
+	"""
+	kind = ARR_ITEM_KIND[app_name]
+	# Arr stores download ids in upper case and searches them as they are.
+	download_id = os.getenv(f"{app_name}_download_id", "").strip().upper()
+	title = os.getenv(f"{app_name}_download_title", "") or download_id
+	try:
+		item_id = int(os.getenv(f"{app_name}_{kind}_id", "") or 0)
+	except ValueError:
+		item_id = 0
+	if not download_id or not item_id:
+		log(f"Blocked import left alone, {app_name} does not know which {kind} it is: {title}")
+		return False
+
+	config = config or arr_api_config(app_name)
+	if not config:
+		fail(f"Cannot import {title}: {app_name} API config is unavailable")
+
+	try:
+		if not grab_was_matched_by_id(app_name, config, download_id, item_id):
+			log(f"Blocked import left alone, the cause is not an ID match: {title}")
+			return False
+		query = urllib.parse.urlencode({
+			"downloadId": download_id,
+			"filterExistingFiles": "true",
+		})
+		candidates = arr_api_request(config, f"manualimport?{query}") or []
+		files = [
+			command_file
+			for command_file in (
+				manual_import_file(app_name, candidate, download_id, item_id)
+				for candidate in candidates
+			)
+			if command_file
+		]
+		if not files:
+			log(f"Blocked import left alone, nothing to import: {title}")
+			return False
+		# Arr waits for this script, so only queue the import and return.
+		arr_api_request(config, "command", {
+			"name": "ManualImport",
+			"importMode": "auto",
+			"files": files,
+		})
+	except (OSError, ValueError) as error:
+		fail(f"Could not ask {app_name} to import {title}: {error}")
+
+	log(f"Asked {app_name} to import {len(files)} file(s) it had blocked on an ID match: {title}")
+	return True
 
 
 def trigger_radarr_rescan(movie_ids, config=None):
 	if not movie_ids:
 		return False
-	config = config or radarr_api_config()
+	config = config or arr_api_config("radarr")
 	if not config:
 		log("Radarr rescan skipped; API config is unavailable")
 		return False
@@ -1408,7 +1539,7 @@ def collect_event(app_name):
 		return {
 			"delete_event": True,
 		}
-	if event_type not in ("Download", "ImportComplete"):
+	if event_type not in ("Download", "ImportComplete", "ManualInteractionRequired"):
 		log(f"Ignoring unsupported event type: {event_type}")
 		raise SystemExit(0)
 
@@ -1416,6 +1547,11 @@ def collect_event(app_name):
 	if download_client.lower() != "qbittorrent":
 		log(f"Ignoring download client: {download_client}")
 		raise SystemExit(0)
+
+	if event_type == "ManualInteractionRequired":
+		return {
+			"manual_interaction_event": True,
+		}
 
 	download_id = os.getenv(f"{app_name}_download_id", "").strip().lower()
 	if not download_id:
@@ -1761,6 +1897,9 @@ def main():
 		fail("Could not detect Sonarr or Radarr environment")
 
 	event = collect_event(app_name)
+	if event.get("manual_interaction_event"):
+		handle_manual_interaction_event(app_name)
+		return
 
 	qbt = QBittorrentClient()
 	qbt.login()
